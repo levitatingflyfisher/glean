@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Amazon → Glean CSV</title>
+  <style>html,body{width:360px;min-width:360px;min-height:220px;}</style>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body style="width:360px;min-height:220px;padding:14px;font-family:system-ui,sans-serif;background:#FBF8F4;color:#2C1810;">
+  <header>
+    <h1 style="color:#A85040;font-size:18px;">Amazon → Glean</h1>
+    <span class="version">v1.0.0</span>
+  </header>
+
+  <section id="not-on-orders" hidden>
+    <p>Open <a href="https://www.amazon.com/your-orders" target="_blank">amazon.com/your-orders</a> to use this extension.</p>
+  </section>
+
+  <section id="form">
+    <div class="row">
+      <label for="year">Year</label>
+      <select id="year">
+        <option value="">(use current page filter)</option>
+      </select>
+    </div>
+
+    <fieldset>
+      <legend>Output</legend>
+      <label class="check">
+        <input type="checkbox" id="fmt-csv" checked>
+        <span>CSV (Amazon Items report format — for Glean import)</span>
+      </label>
+      <label class="check">
+        <input type="checkbox" id="fmt-jsonl">
+        <span>JSONL (Glean sidecar — drop into <code>.glean/amazon_orders.jsonl</code>)</span>
+      </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Enrichment <small>(slower, more accurate)</small></legend>
+      <label class="check">
+        <input type="checkbox" id="enrich-details">
+        <span>Fetch per-order details (accurate per-item prices + quantities)</span>
+      </label>
+      <label class="check">
+        <input type="checkbox" id="enrich-categories">
+        <span>Fetch category breadcrumbs (one extra fetch per unique product, cached)</span>
+      </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Pacing</legend>
+      <div class="row">
+        <label for="delay">Delay between fetches (ms)</label>
+        <input type="number" id="delay" value="1500" min="500" step="500">
+      </div>
+    </fieldset>
+
+    <div class="actions">
+      <button id="export" class="primary">Export</button>
+      <button id="cancel" hidden>Cancel</button>
+    </div>
+  </section>
+
+  <section id="progress" hidden>
+    <div class="stage" id="stage"></div>
+    <div class="bar"><div id="bar-fill"></div></div>
+    <div class="detail" id="detail"></div>
+  </section>
+
+  <section id="result" hidden>
+    <div class="success" id="success-msg"></div>
+  </section>
+
+  <section id="error" hidden>
+    <div class="failure" id="error-msg"></div>
+  </section>
+
+  <footer>
+    <a id="cache-stats" href="#">Cached categories: 0</a>
+    <a id="clear-cache" href="#">Clear cache</a>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

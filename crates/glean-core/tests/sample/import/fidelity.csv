@@ -1,0 +1,5 @@
+Run Date,Action,Symbol,Security Description,Security Type,Quantity,Price ($),Commission ($),Fees ($),Accrued Interest ($),Amount ($),Settlement Date
+03/02/2026,CONTRIBUTION,,No Description,Cash,,,,,,600.00,
+03/03/2026,YOU BOUGHT,SMPLX,SAMPLE INDEX FUND,Cash,,,,,,-790.00,
+03/20/2026,DIVIDEND RECEIVED,SMPLX,SAMPLE INDEX FUND,Cash,,,,,,5.00,
+03/20/2026,REINVESTMENT,SMPLX,SAMPLE INDEX FUND,Cash,,,,,,,

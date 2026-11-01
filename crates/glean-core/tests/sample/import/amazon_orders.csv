@@ -1,0 +1,6 @@
+Order Date,Order ID,Title,Category,Quantity,Item Total,Order Status,Shipment Date,Buyer Name,Shipping Address Street 1,Shipping Address City,Shipping Address State,Shipping Address Zip,Ordering Customer Email
+04/15/2026,100-0000001-0000001,Sample Notebook,Office,1,$20.00,Shipped,04/17/2026,Sample Family,1 Example Way,Sampleton,ZZ,99999,family@example.com
+04/15/2026,100-0000001-0000001,Sample Pens,Office,2,$5.00,Shipped,04/17/2026,Sample Family,1 Example Way,Sampleton,ZZ,99999,family@example.com
+04/10/2026,100-0000002-0000002,Sample Lamp,Home,1,$15.00,Shipped,04/12/2026,Sample Family,1 Example Way,Sampleton,ZZ,99999,family@example.com
+04/18/2026,100-0000003-0000003,Sample Mug,Kitchen,1,$10.00,Shipment planned,,Sample Family,1 Example Way,Sampleton,ZZ,99999,family@example.com
+04/19/2026,100-0000004-0000004,Sample Chair,Home,1,$40.00,Cancelled,,Sample Family,1 Example Way,Sampleton,ZZ,99999,family@example.com

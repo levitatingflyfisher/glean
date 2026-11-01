@@ -1,0 +1,19 @@
+/target
+# The wasm-viewer crates live outside the workspace, so they build into their
+# own target/ dirs (not caught by the root-anchored /target above). Ignore
+# those plus the generated nodejs parity glue.
+crates/glean-wasm/target/
+crates/glean-core-wasm/target/
+crates/glean-wasm/pkg-node/
+**/*.sqlite
+**/*.db
+.DS_Store
+.worktrees
+.claude/
+.superpowers/
+docs/superpowers/
+CLAUDE.md
+node_modules/
+dist/
+/docs/superpowers/
+test/visual/failures/

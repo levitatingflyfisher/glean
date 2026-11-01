@@ -1,0 +1,4 @@
+Date,Time,Time Zone,Gross Sales,Discounts,Net Sales,Tax,Tip,Partial Refunds,Total Collected,Source,Card,Fees,Net Total,Transaction ID,Payment ID,Description
+2026-03-07,12:00:00,UTC,$35.00,$0.00,$35.00,$0.00,$0.00,$0.00,$35.00,Point of Sale,Cash,$0.00,$35.00,SAMPLE-TX-0,SAMPLE-PAY-0,Lemonade x 10
+2026-03-14,12:00:00,UTC,$10.00,$0.00,$10.00,$0.00,$0.00,$0.00,$10.00,Point of Sale,Cash,$0.00,$10.00,SAMPLE-TX-1,SAMPLE-PAY-1,Cookies x 6
+2026-03-21,12:00:00,UTC,-$10.00,$0.00,-$10.00,$0.00,$0.00,$0.00,-$10.00,Point of Sale,Cash,$0.00,-$10.00,SAMPLE-TX-2,SAMPLE-PAY-2,Refund: Lemonade x 2

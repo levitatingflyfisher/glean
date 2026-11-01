@@ -1,0 +1,3 @@
+Username,ID,Datetime,Type,Status,Note,From,To,Amount (total),Amount (tip),Amount (tax),Amount (fee),Funding Source,Destination,Beginning Balance,Ending Balance,Statement Period Venmo Fees,Terminal Location,Year to Date Venmo Fees,Disclaimer
+@sample-parent,1000001,2026-03-08T18:30:00,Payment,Complete,Lunch split,Sample Parent,Example Friend,- $20.00,,,,Example Bank,,,,,Venmo,,
+@sample-parent,1000002,2026-03-21T09:15:00,Payment,Complete,Shared groceries,Example Friend,Sample Parent,+ $120.00,,,,Example Bank,,,,,Venmo,,

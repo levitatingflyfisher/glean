@@ -1,0 +1,77 @@
+# Builds the Glean desktop app (Tauri) for Linux, Windows, and macOS on native
+# runners and publishes the bundles to a GitHub release. Linux can be built
+# locally (AppImage/.deb); Windows and macOS cannot be cross-compiled from
+# Linux, so this CI is the supported way to produce them.
+#
+# Trigger: push a tag like `glean-v0.1.0`, or run it manually from the Actions
+# tab (workflow_dispatch).
+name: glean desktop release
+
+on:
+  push:
+    tags: ['glean-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create (e.g. glean-v0.1.0)'
+        required: true
+        default: glean-v0.1.0
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest          # universal binary (Apple Silicon + Intel)
+            args: '--target universal-apple-darwin'
+          - platform: ubuntu-22.04
+            args: ''
+          - platform: windows-latest
+            args: ''
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Cache cargo
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Linux system deps (webkit2gtk for the Tauri webview)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+
+      - name: Install frontend deps
+        working-directory: crates/glean-app
+        run: npm install
+
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: crates/glean-app
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          releaseName: Glean Desktop ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          releaseBody: |
+            Glean — local-first family finance (hledger / Paisa model).
+            - Linux: `.AppImage` (any distro) or `.deb` (Debian/Ubuntu)
+            - Windows: `.msi` / NSIS `-setup.exe`
+            - macOS: `.dmg` (universal — Apple Silicon + Intel)
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

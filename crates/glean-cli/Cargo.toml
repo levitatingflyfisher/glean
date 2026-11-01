@@ -1,0 +1,23 @@
+[package]
+name    = "glean-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "glean"
+path = "src/main.rs"
+
+[dependencies]
+anyhow       = { workspace = true }
+chrono       = { workspace = true }
+clap         = { version = "4", features = ["derive"] }
+crossterm    = { workspace = true }
+glean-core   = { path = "../glean-core" }
+ratatui      = { workspace = true }
+rust_decimal = { workspace = true }
+serde_json   = { workspace = true }
+uuid         = { workspace = true }
+
+[dev-dependencies]
+rust_decimal_macros = "1"
+tempfile            = "3"

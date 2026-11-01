@@ -1,0 +1,33 @@
+[workspace]
+members = [
+    "crates/glean-core",
+    "crates/glean-cli",
+    "crates/glean-app/src-tauri",
+    "tools/fixture-gen",
+]
+# The wasm read-only viewer crates are deliberately OUTSIDE this workspace.
+# They compile glean-core's source against rusqlite =0.38 (which routes to
+# sqlite-wasm-rs on wasm32); rusqlite 0.38 pulls libsqlite3-sys 0.36, whose
+# `links = "sqlite3"` cannot coexist in one dependency graph with the desktop's
+# rusqlite 0.31 / libsqlite3-sys 0.28 — a hard cargo resolver rule that no
+# target- or feature-gating can bypass. Excluding them keeps the native
+# workspace (and its Cargo.lock) byte-identical: desktop stays on 0.31.
+exclude = [
+    "crates/glean-core-wasm",
+    "crates/glean-wasm",
+]
+resolver = "2"
+
+[workspace.dependencies]
+anyhow       = "1"
+chrono       = { version = "0.4", features = ["serde"] }
+crossterm    = { version = "0.28", features = ["event-stream"] }
+ratatui      = "0.29"
+rust_decimal        = { version = "1", features = ["serde-with-str"] }
+rust_decimal_macros = "1"
+serde        = { version = "1", features = ["derive"] }
+serde_json   = "1"
+thiserror    = "1"
+toml         = "0.8"
+uuid         = { version = "1", features = ["v4", "serde"] }
+walkdir      = "2"

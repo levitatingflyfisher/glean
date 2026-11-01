@@ -1,0 +1,5 @@
+Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit
+2026-03-05,2026-03-05,0000,GADGET BARN,Merchandise,210.00,
+2026-03-11,2026-03-11,0000,SAMPLE CAFE,Merchandise,30.00,
+2026-03-24,2026-03-24,0000,AUTOPAY PAYMENT,Payment/Credit,,300.00
+2026-03-28,,0000,PENDING AUTHORIZATION,Other,,

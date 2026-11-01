@@ -1,0 +1,5 @@
+Date,Amount,Category,Description
+2026-03-01,800.00,Deposit,ACH Deposit
+2026-03-15,-10.00,Fee,Advisory Fee
+2026-03-20,5.00,Dividend,Dividend
+2026-03-31,10.00,Interest,

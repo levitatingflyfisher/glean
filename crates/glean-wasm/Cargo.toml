@@ -1,0 +1,26 @@
+# The wasm bridge for the read-only viewer. Depends on `glean-core-wasm` (the
+# real glean engine compiled against rusqlite =0.38 → sqlite-wasm-rs) and
+# exposes a single `analyze(journal, accounts) -> JSON` entry point via
+# wasm-bindgen. Deliberately OUTSIDE the workspace (see root Cargo.toml).
+#
+# wasm-bindgen is pinned to =0.2.126 to match the prebuilt CLI used to generate
+# the JS glue — the runtime crate and the bindgen CLI must be the same version.
+[package]
+name    = "glean-wasm"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glean-core   = { package = "glean-core-wasm", path = "../glean-core-wasm" }
+wasm-bindgen = "=0.2.126"
+serde        = { version = "1", features = ["derive"] }
+serde_json   = "1"
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+chrono       = { version = "0.4", features = ["serde"] }
+
+[profile.release]
+opt-level = "z"
+lto       = true

@@ -1,0 +1,1146 @@
+use glean_core::error::GleanError;
+use glean_core::store::GleanStore;
+use chrono::NaiveDate;
+use rust_decimal_macros::dec;
+use std::fs;
+use tempfile::tempdir;
+
+fn minimal_toml() -> &'static str {
+    r#"
+[tithing]
+base_accounts = ["income:salary"]
+exclude_accounts = []
+rate = 0.10
+
+[sync]
+journal_dir = "."
+cache_path = ":memory:"
+"#
+}
+
+/// A small accounts.journal with two declared accounts.
+const DECLARED_ACCOUNTS_JOURNAL: &str = "account assets:checking:chase
+    ; glean-is-budgeted: true
+    ; glean-is-trackable: true
+
+account liabilities:credit:amex
+    ; glean-is-budgeted: true
+    ; glean-is-trackable: true
+";
+
+/// A transaction journal that uses one declared account (chase) plus one
+/// undeclared "observed" account (expenses:food:groceries).
+const OBSERVED_JOURNAL: &str = "2026-03-05 ! Grocermart Wholesale
+    ; glean-id: 11111111-1111-4111-b111-111111111111
+    expenses:food:groceries              $125.50
+    assets:checking:chase              -$125.50
+";
+
+// ── list_accounts ─────────────────────────────────────────────────────────────
+
+#[test]
+fn list_accounts_merges_declared_and_observed() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+    fs::write(dir.path().join("march.journal"), OBSERVED_JOURNAL).unwrap();
+
+    let store    = GleanStore::from_dir(dir.path()).unwrap();
+    let accounts = store.list_accounts().unwrap();
+
+    // Declared accounts must appear
+    assert!(accounts.iter().any(|a| a == "assets:checking:chase"));
+    assert!(accounts.iter().any(|a| a == "liabilities:credit:amex"));
+    // Observed-only account must also appear
+    assert!(accounts.iter().any(|a| a == "expenses:food:groceries"));
+}
+
+#[test]
+fn list_accounts_returns_sorted_unique() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+    // Two transactions that reuse the same observed account → dedup required
+    let txns = "2026-03-05 ! Grocermart
+    ; glean-id: 11111111-1111-4111-b111-111111111111
+    expenses:food:groceries              $10.00
+    assets:checking:chase              -$10.00
+
+2026-03-06 ! Valley Grocery
+    ; glean-id: 22222222-2222-4222-b222-222222222222
+    expenses:food:groceries              $20.00
+    assets:checking:chase              -$20.00
+";
+    fs::write(dir.path().join("march.journal"), txns).unwrap();
+
+    let store    = GleanStore::from_dir(dir.path()).unwrap();
+    let accounts = store.list_accounts().unwrap();
+
+    // Sorted
+    let mut sorted = accounts.clone();
+    sorted.sort();
+    assert_eq!(accounts, sorted, "list_accounts must return sorted output");
+
+    // Unique (no duplicates)
+    let mut deduped = accounts.clone();
+    deduped.sort();
+    deduped.dedup();
+    assert_eq!(accounts.len(), deduped.len(), "list_accounts must return unique entries");
+}
+
+#[test]
+fn list_accounts_includes_uncategorized_sentinels() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+    // No transactions — sentinels must still appear.
+
+    let store    = GleanStore::from_dir(dir.path()).unwrap();
+    let accounts = store.list_accounts().unwrap();
+
+    assert!(accounts.iter().any(|a| a == "expenses:uncategorized"),
+            "expenses:uncategorized sentinel must appear in picker list");
+    assert!(accounts.iter().any(|a| a == "income:uncategorized"),
+            "income:uncategorized sentinel must appear in picker list");
+}
+
+// ── declare_account ───────────────────────────────────────────────────────────
+
+#[test]
+fn declare_account_appends_to_accounts_journal() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    let accts_path = dir.path().join("accounts.journal");
+    fs::write(&accts_path, DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    store.declare_account("expenses:food:groceries").unwrap();
+
+    let contents = fs::read_to_string(&accts_path).unwrap();
+    assert!(contents.contains("account expenses:food:groceries"),
+            "declare_account must append the `account <name>` directive; got:\n{contents}");
+
+    // And it must now appear in list_accounts
+    let accounts = store.list_accounts().unwrap();
+    assert!(accounts.iter().any(|a| a == "expenses:food:groceries"));
+}
+
+#[test]
+fn declare_account_idempotent() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    let accts_path = dir.path().join("accounts.journal");
+    fs::write(&accts_path, DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    // chase is ALREADY declared.
+    store.declare_account("assets:checking:chase").unwrap();
+    store.declare_account("assets:checking:chase").unwrap();
+
+    let contents = fs::read_to_string(&accts_path).unwrap();
+    let occurrences = contents.matches("account assets:checking:chase").count();
+    assert_eq!(occurrences, 1,
+               "declare_account must be idempotent; got {occurrences} declarations");
+}
+
+#[test]
+fn declare_account_rejects_empty_or_whitespace() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    for invalid in &["", " ", "  ", "\t", "\n"] {
+        let result = store.declare_account(invalid);
+        assert!(
+            matches!(result, Err(GleanError::ValidationError(_))),
+            "declare_account({invalid:?}) must reject with ValidationError, got {result:?}"
+        );
+    }
+
+    // Leading/trailing whitespace must also be rejected (not silently trimmed —
+    // silently trimming could mask typos the wife is trying to fix).
+    let result = store.declare_account(" expenses:food ");
+    assert!(
+        matches!(result, Err(GleanError::ValidationError(_))),
+        "declare_account must reject names with leading/trailing whitespace"
+    );
+
+    // Invalid characters (hledger allows most, but spaces in the middle are invalid)
+    let result = store.declare_account("expenses food");
+    assert!(
+        matches!(result, Err(GleanError::ValidationError(_))),
+        "declare_account must reject names with internal spaces"
+    );
+}
+
+#[test]
+fn declare_account_creates_accounts_journal_if_missing() {
+    // If the user never created accounts.journal, declare_account should create one.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    // No accounts.journal yet.
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    store.declare_account("expenses:food:groceries").unwrap();
+
+    let accts_path = dir.path().join("accounts.journal");
+    assert!(accts_path.exists(), "declare_account must create accounts.journal if missing");
+    let contents = fs::read_to_string(&accts_path).unwrap();
+    assert!(contents.contains("account expenses:food:groceries"));
+}
+
+// ── add_categorization_rule ───────────────────────────────────────────────────
+
+#[test]
+fn add_categorization_rule_appends_to_config() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    // Precondition: no rules yet
+    assert_eq!(store.get_config().rules.len(), 0);
+
+    store.add_categorization_rule("GROCERMART", "expenses:food:groceries", None).unwrap();
+
+    // In-memory config should reflect new rule
+    let rules = &store.get_config().rules;
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].payee_contains.as_deref(), Some("GROCERMART"));
+    assert_eq!(rules[0].account, "expenses:food:groceries");
+    assert!(rules[0].direction.is_none());
+
+    // And glean.toml on disk should contain the [[rules]] entry
+    let toml_contents = fs::read_to_string(dir.path().join("glean.toml")).unwrap();
+    assert!(
+        toml_contents.contains("GROCERMART"),
+        "glean.toml must contain the new rule payee; got:\n{toml_contents}"
+    );
+    assert!(
+        toml_contents.contains("expenses:food:groceries"),
+        "glean.toml must contain the new rule account; got:\n{toml_contents}"
+    );
+}
+
+#[test]
+fn add_categorization_rule_idempotent_on_exact_duplicate() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.add_categorization_rule("GROCERMART", "expenses:food:groceries", None).unwrap();
+    store.add_categorization_rule("GROCERMART", "expenses:food:groceries", None).unwrap();
+    store.add_categorization_rule("GROCERMART", "expenses:food:groceries", None).unwrap();
+
+    // Still only one rule
+    assert_eq!(store.get_config().rules.len(), 1);
+
+    // And the TOML should not have multiple GROCERMART entries
+    let toml_contents = fs::read_to_string(dir.path().join("glean.toml")).unwrap();
+    let occurrences = toml_contents.matches("GROCERMART").count();
+    assert_eq!(
+        occurrences, 1,
+        "add_categorization_rule must be idempotent on exact duplicate; got {occurrences}"
+    );
+}
+
+#[test]
+fn add_categorization_rule_allows_same_payee_different_account() {
+    // Same payee string, two different accounts — these are NOT duplicates.
+    // Rules are first-match-wins, so the user legitimately might want both
+    // rules (e.g., one for "GROCERMART GAS" going to fuel, another for "GROCERMART"
+    // going to groceries). Since we match on exact (payee_contains, account)
+    // pair, having the same payee_contains with different accounts must
+    // produce two rules.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.add_categorization_rule("AMAZON", "expenses:shopping", None).unwrap();
+    store.add_categorization_rule("AMAZON", "expenses:household", None).unwrap();
+
+    assert_eq!(store.get_config().rules.len(), 2);
+    assert!(store.get_config().rules.iter().any(|r|
+        r.payee_contains.as_deref() == Some("AMAZON") && r.account == "expenses:shopping"));
+    assert!(store.get_config().rules.iter().any(|r|
+        r.payee_contains.as_deref() == Some("AMAZON") && r.account == "expenses:household"));
+}
+
+// ── add_tags / tagged helpers ─────────────────────────────────────────────────
+
+const TAG_PENDING_JOURNAL: &str = "2026-03-05 ! Grocermart Wholesale
+    ; glean-id: 11111111-1111-4111-b111-111111111111
+    expenses:uncategorized               $125.50
+    liabilities:credit:chase-sapphire  -$125.50
+";
+
+#[test]
+fn add_tags_appends_to_all_postings() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    let journal_path = dir.path().join("march.journal");
+    fs::write(&journal_path, TAG_PENDING_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+    store.add_tags(tx_id, &["trip:sample-2026".to_string()]).unwrap();
+
+    let content = fs::read_to_string(&journal_path).unwrap();
+    // Both postings must carry the tag
+    let tag_count = content.matches("trip:sample-2026").count();
+    assert_eq!(tag_count, 2, "tag must be on both postings; got {tag_count}");
+
+    // SQLite cache must also be updated: tag-based lookup should find this tx.
+    let tagged = store.transactions_with_tag("trip:sample-2026").unwrap();
+    assert_eq!(tagged.len(), 1, "tag must be indexed so transactions_with_tag finds it");
+    assert_eq!(tagged[0].id, tx_id);
+}
+
+#[test]
+fn add_tags_idempotent_on_duplicate() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    let journal_path = dir.path().join("march.journal");
+    fs::write(&journal_path, TAG_PENDING_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+
+    store.add_tags(tx_id, &["trip:sample-2026".to_string()]).unwrap();
+    store.add_tags(tx_id, &["trip:sample-2026".to_string()]).unwrap();
+    store.add_tags(tx_id, &["trip:sample-2026".to_string()]).unwrap();
+
+    // Still exactly two occurrences (one per posting).
+    let content = fs::read_to_string(&journal_path).unwrap();
+    assert_eq!(
+        content.matches("trip:sample-2026").count(),
+        2,
+        "idempotent add_tags must not duplicate tags"
+    );
+}
+
+#[test]
+fn add_tags_rejects_invalid_format() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("march.journal"), TAG_PENDING_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+
+    let invalids = [
+        "",                  // empty
+        "no-colon",          // no colon
+        "too:many:colons",   // multiple colons
+        "has space:value",   // whitespace in key
+        "key: value",        // whitespace in value
+        ":value",            // empty key
+        "key:",              // empty value
+        "   ",               // only whitespace
+        "key:val;injected",  // ';' would break hledger comment parsing
+        "key:val,injected",  // ',' is the tag-list delimiter
+    ];
+    for bad in invalids {
+        let r = store.add_tags(tx_id, &[bad.to_string()]);
+        assert!(
+            matches!(r, Err(GleanError::ValidationError(_))),
+            "add_tags({bad:?}) must reject with ValidationError, got {r:?}"
+        );
+    }
+}
+
+#[test]
+fn recategorize_with_tags_applies_both() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    let journal_path = dir.path().join("march.journal");
+    fs::write(&journal_path, TAG_PENDING_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+    store
+        .recategorize_and_tag(
+            tx_id,
+            "expenses:uncategorized",
+            "expenses:transportation:public-transit",
+            &["trip:sample-2026".to_string()],
+        )
+        .unwrap();
+
+    let content = fs::read_to_string(&journal_path).unwrap();
+    assert!(content.contains("expenses:transportation:public-transit"));
+    assert!(!content.contains("expenses:uncategorized"));
+    // Tag appears on both postings
+    assert_eq!(content.matches("trip:sample-2026").count(), 2);
+
+    // SQLite reflects new account AND tag
+    let tagged = store.transactions_with_tag("trip:sample-2026").unwrap();
+    assert_eq!(tagged.len(), 1);
+    assert!(tagged[0]
+        .postings
+        .iter()
+        .any(|p| p.account == "expenses:transportation:public-transit"));
+}
+
+#[test]
+fn mark_reviewed_with_tags_applies_tags() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    let journal_path = dir.path().join("march.journal");
+    fs::write(&journal_path, TAG_PENDING_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+
+    store
+        .mark_reviewed_with_tags(tx_id, &["trip:sample-2026".to_string()])
+        .unwrap();
+
+    let content = fs::read_to_string(&journal_path).unwrap();
+    // Flag flipped
+    assert!(content.contains("2026-03-05 * Grocermart Wholesale"));
+    // Tag on both postings
+    assert_eq!(content.matches("trip:sample-2026").count(), 2);
+}
+
+#[test]
+fn transactions_with_tag_finds_newly_added() {
+    // End-to-end: adding a tag should make the transaction queryable by that tag.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("march.journal"), TAG_PENDING_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+
+    // Before: no tagged transactions
+    let before = store.transactions_with_tag("kid:robin").unwrap();
+    assert!(before.is_empty());
+
+    store.add_tags(tx_id, &["kid:robin".to_string()]).unwrap();
+
+    let after = store.transactions_with_tag("kid:robin").unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].payee, "Grocermart Wholesale");
+}
+
+#[test]
+fn add_tags_accepts_multiple_tags_in_one_call() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("march.journal"), TAG_PENDING_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+    store
+        .add_tags(
+            tx_id,
+            &["trip:sample-2026".to_string(), "kid:robin".to_string()],
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.transactions_with_tag("trip:sample-2026").unwrap().len(),
+        1
+    );
+    assert_eq!(store.transactions_with_tag("kid:robin").unwrap().len(), 1);
+}
+
+// ── list_all_tags ─────────────────────────────────────────────────────────────
+
+#[test]
+fn list_all_tags_returns_distinct_sorted() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("march.journal"), TAG_PENDING_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+
+    store.add_tags(tx_id, &["kid:robin".to_string()]).unwrap();
+    store
+        .add_tags(tx_id, &["trip:sample-2026".to_string()])
+        .unwrap();
+    // Add a duplicate of the first — list_all_tags must still return distinct.
+    store.add_tags(tx_id, &["kid:robin".to_string()]).unwrap();
+
+    let tags = store.list_all_tags().unwrap();
+    assert_eq!(
+        tags,
+        vec!["kid:robin".to_string(), "trip:sample-2026".to_string()],
+        "list_all_tags must be distinct and sorted"
+    );
+}
+
+#[test]
+fn list_all_tags_empty_when_no_tags() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("march.journal"), TAG_PENDING_JOURNAL).unwrap();
+
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    let tags = store.list_all_tags().unwrap();
+    assert!(tags.is_empty());
+}
+
+#[test]
+fn add_categorization_rule_with_direction_inflow_for_income() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.add_categorization_rule("PAYROLL", "income:salary", Some("inflow")).unwrap();
+
+    let rules = &store.get_config().rules;
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].payee_contains.as_deref(), Some("PAYROLL"));
+    assert_eq!(rules[0].account, "income:salary");
+    assert_eq!(rules[0].direction.as_deref(), Some("inflow"));
+
+    let toml_contents = fs::read_to_string(dir.path().join("glean.toml")).unwrap();
+    assert!(
+        toml_contents.contains("inflow"),
+        "glean.toml must contain the direction field; got:\n{toml_contents}"
+    );
+}
+
+// ── Envelope budgeting ───────────────────────────────────────────────────
+
+/// Minimal journal that drives envelope-spend tests (April 2026).
+const ENVELOPE_JOURNAL: &str = "\
+2026-03-05 * Grocermart
+    expenses:food:groceries  $300.00
+    liabilities:credit:amex  -$300.00
+
+2026-04-02 * Corner Grocery
+    expenses:food:groceries  $200.00
+    liabilities:credit:amex  -$200.00
+";
+
+fn write_envelope_fixture(dir: &std::path::Path, glean_toml_body: &str) {
+    fs::write(dir.join("glean.toml"), glean_toml_body).unwrap();
+    fs::write(dir.join("accounts.journal"),
+              "account expenses:food:groceries
+account liabilities:credit:amex
+").unwrap();
+    fs::write(dir.join("envelopes.journal"), ENVELOPE_JOURNAL).unwrap();
+}
+
+fn envelope_toml(extra: &str) -> String {
+    format!(
+        "{minimal}\n{extra}",
+        minimal = minimal_toml(),
+    )
+}
+
+#[test]
+fn has_envelopes_false_when_none_defined() {
+    let dir = tempdir().unwrap();
+    write_envelope_fixture(dir.path(), minimal_toml());
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    assert!(!store.has_envelopes());
+}
+
+#[test]
+fn has_envelopes_true_when_defined() {
+    let dir = tempdir().unwrap();
+    let toml = envelope_toml(
+        "[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+",
+    );
+    write_envelope_fixture(dir.path(), &toml);
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    assert!(store.has_envelopes());
+}
+
+#[test]
+fn get_envelope_status_returns_empty_when_none() {
+    let dir = tempdir().unwrap();
+    write_envelope_fixture(dir.path(), minimal_toml());
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    assert!(store.get_envelope_status(2026, 4).unwrap().is_empty());
+}
+
+#[test]
+fn set_envelope_allocation_writes_toml_section() {
+    let dir = tempdir().unwrap();
+    let toml = envelope_toml(
+        "[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+",
+    );
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.set_envelope_allocation(2026, 4, "Food", "650.00").unwrap();
+
+    let result = fs::read_to_string(dir.path().join("glean.toml")).unwrap();
+    assert!(result.contains(r#"[envelope_allocations."2026-04"]"#),
+            "section must be written:\n{result}");
+    assert!(result.contains(r#"Food = "650.00""#),
+            "amount must appear:\n{result}");
+    // In-memory config must reflect the upsert too.
+    let april = store
+        .get_config()
+        .envelope_allocations
+        .allocations
+        .get("2026-04")
+        .unwrap();
+    assert_eq!(april.get("Food").map(String::as_str), Some("650.00"));
+}
+
+#[test]
+fn set_envelope_allocation_upserts_existing_month() {
+    let dir = tempdir().unwrap();
+    let toml = envelope_toml(
+        "[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+
+[[envelope]]
+name = \"Gas\"
+accounts = [\"expenses:transportation:gas\"]
+default_monthly = \"200.00\"
+
+[envelope_allocations.\"2026-04\"]
+Food = \"600.00\"
+Gas = \"200.00\"
+",
+    );
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.set_envelope_allocation(2026, 4, "Food", "700.00").unwrap();
+
+    let april = store
+        .get_config()
+        .envelope_allocations
+        .allocations
+        .get("2026-04")
+        .unwrap();
+    assert_eq!(april.get("Food").map(String::as_str), Some("700.00"),
+               "Food must be overwritten");
+    assert_eq!(april.get("Gas").map(String::as_str), Some("200.00"),
+               "Gas must be preserved");
+}
+
+#[test]
+fn set_envelope_allocation_preserves_unrelated_envelopes() {
+    // Same envelope in two months; updating April must not touch March.
+    let dir = tempdir().unwrap();
+    let toml = envelope_toml(
+        "[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+
+[envelope_allocations.\"2026-03\"]
+Food = \"550.00\"
+",
+    );
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.set_envelope_allocation(2026, 4, "Food", "650.00").unwrap();
+
+    let allocs = &store.get_config().envelope_allocations.allocations;
+    assert_eq!(allocs.get("2026-03").and_then(|m| m.get("Food")).map(String::as_str),
+               Some("550.00"), "March must be untouched");
+    assert_eq!(allocs.get("2026-04").and_then(|m| m.get("Food")).map(String::as_str),
+               Some("650.00"), "April upsert must succeed");
+}
+
+#[test]
+fn set_envelope_allocation_rejects_unparseable_amount() {
+    let dir = tempdir().unwrap();
+    let toml = envelope_toml(
+        "[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+",
+    );
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    let err = store.set_envelope_allocation(2026, 4, "Food", "not-a-number").unwrap_err();
+    match err {
+        GleanError::ConfigError(_) => (),
+        other => panic!("expected ConfigError, got: {other:?}"),
+    }
+    // File on disk must NOT have been touched with the bogus value.
+    let result = fs::read_to_string(dir.path().join("glean.toml")).unwrap();
+    assert!(!result.contains("not-a-number"),
+            "file must not contain the bogus amount:\n{result}");
+}
+
+#[test]
+fn copy_allocations_from_prior_month_copies_all_entries() {
+    let dir = tempdir().unwrap();
+    let toml = envelope_toml(
+        "[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+
+[[envelope]]
+name = \"Gas\"
+accounts = [\"expenses:transportation:gas\"]
+default_monthly = \"200.00\"
+
+[envelope_allocations.\"2026-03\"]
+Food = \"550.00\"
+Gas = \"180.00\"
+",
+    );
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.copy_allocations_from_prior_month(2026, 4).unwrap();
+
+    let april = store
+        .get_config()
+        .envelope_allocations
+        .allocations
+        .get("2026-04")
+        .unwrap();
+    assert_eq!(april.get("Food").map(String::as_str), Some("550.00"));
+    assert_eq!(april.get("Gas").map(String::as_str),  Some("180.00"));
+}
+
+#[test]
+fn copy_allocations_from_prior_month_noop_when_no_prior() {
+    let dir = tempdir().unwrap();
+    let toml = envelope_toml(
+        "[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+",
+    );
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.copy_allocations_from_prior_month(2026, 4).unwrap();
+
+    let allocs = &store.get_config().envelope_allocations.allocations;
+    assert!(allocs.get("2026-04").is_none(),
+            "no prior-month data → no 2026-04 section created");
+}
+
+#[test]
+fn set_envelope_allocation_preserves_existing_comments() {
+    // Seed the file with an inline comment we expect to survive the write.
+    let dir = tempdir().unwrap();
+    let toml_body = format!(
+        "{minimal}
+
+# === Envelope budgeting ===
+[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+",
+        minimal = minimal_toml(),
+    );
+    write_envelope_fixture(dir.path(), &toml_body);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.set_envelope_allocation(2026, 4, "Food", "650.00").unwrap();
+
+    let on_disk = fs::read_to_string(dir.path().join("glean.toml")).unwrap();
+    assert!(on_disk.contains("# === Envelope budgeting ==="),
+            "comment must survive patch:\n{on_disk}");
+}
+
+// ── move_envelope_allocation ─────────────────────────────────────────────
+
+fn two_envelope_toml() -> String {
+    envelope_toml(
+        "[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+
+[[envelope]]
+name = \"Gas\"
+accounts = [\"expenses:transportation:gas\"]
+default_monthly = \"200.00\"
+",
+    )
+}
+
+#[test]
+fn move_envelope_allocation_happy_path() {
+    let dir = tempdir().unwrap();
+    let toml = envelope_toml(
+        "[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+
+[[envelope]]
+name = \"Gas\"
+accounts = [\"expenses:transportation:gas\"]
+default_monthly = \"200.00\"
+
+[envelope_allocations.\"2026-04\"]
+Food = \"600.00\"
+Gas = \"200.00\"
+",
+    );
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.move_envelope_allocation(2026, 4, "Food", "Gas", "50.00").unwrap();
+
+    let april = store
+        .get_config()
+        .envelope_allocations
+        .allocations
+        .get("2026-04")
+        .unwrap();
+    assert_eq!(april.get("Food").map(String::as_str), Some("550.00"));
+    assert_eq!(april.get("Gas").map(String::as_str),  Some("250.00"));
+}
+
+#[test]
+fn move_envelope_allocation_materializes_from_default_when_no_override() {
+    // No `[envelope_allocations."2026-04"]` in config — the move must start
+    // from each envelope's `default_monthly`.
+    let dir = tempdir().unwrap();
+    let toml = two_envelope_toml();
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.move_envelope_allocation(2026, 4, "Food", "Gas", "100.00").unwrap();
+
+    let april = store
+        .get_config()
+        .envelope_allocations
+        .allocations
+        .get("2026-04")
+        .expect("April override must be materialized");
+    assert_eq!(april.get("Food").map(String::as_str), Some("500.00"),
+               "Food = 600 default - 100 moved");
+    assert_eq!(april.get("Gas").map(String::as_str),  Some("300.00"),
+               "Gas = 200 default + 100 moved");
+}
+
+#[test]
+fn move_envelope_allocation_preserves_other_months() {
+    let dir = tempdir().unwrap();
+    let toml = envelope_toml(
+        "[[envelope]]
+name = \"Food\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+
+[[envelope]]
+name = \"Gas\"
+accounts = [\"expenses:transportation:gas\"]
+default_monthly = \"200.00\"
+
+[envelope_allocations.\"2026-03\"]
+Food = \"550.00\"
+Gas = \"180.00\"
+
+[envelope_allocations.\"2026-04\"]
+Food = \"600.00\"
+Gas = \"200.00\"
+",
+    );
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    store.move_envelope_allocation(2026, 4, "Food", "Gas", "75.00").unwrap();
+
+    let allocs = &store.get_config().envelope_allocations.allocations;
+    let march  = allocs.get("2026-03").unwrap();
+    assert_eq!(march.get("Food").map(String::as_str), Some("550.00"),
+               "March Food must be untouched");
+    assert_eq!(march.get("Gas").map(String::as_str),  Some("180.00"),
+               "March Gas must be untouched");
+    let april = allocs.get("2026-04").unwrap();
+    assert_eq!(april.get("Food").map(String::as_str), Some("525.00"));
+    assert_eq!(april.get("Gas").map(String::as_str),  Some("275.00"));
+}
+
+#[test]
+fn move_envelope_allocation_rejects_negative_amount() {
+    let dir = tempdir().unwrap();
+    let toml = two_envelope_toml();
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    let err = store.move_envelope_allocation(2026, 4, "Food", "Gas", "-50.00").unwrap_err();
+    match err {
+        GleanError::ConfigError(_) => (),
+        other => panic!("expected ConfigError for negative amount, got: {other:?}"),
+    }
+    // Zero should also be rejected.
+    let err = store.move_envelope_allocation(2026, 4, "Food", "Gas", "0").unwrap_err();
+    assert!(matches!(err, GleanError::ConfigError(_)));
+    // Garbage input should be rejected too.
+    let err = store.move_envelope_allocation(2026, 4, "Food", "Gas", "nope").unwrap_err();
+    assert!(matches!(err, GleanError::ConfigError(_)));
+}
+
+#[test]
+fn move_envelope_allocation_rejects_unknown_from_envelope() {
+    let dir = tempdir().unwrap();
+    let toml = two_envelope_toml();
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    let err = store.move_envelope_allocation(2026, 4, "Ghost", "Gas", "50.00").unwrap_err();
+    match err {
+        GleanError::ConfigError(msg) => {
+            assert!(msg.contains("Ghost"),
+                    "error message should name the unknown envelope, got: {msg}");
+        }
+        other => panic!("expected ConfigError, got: {other:?}"),
+    }
+    let err = store.move_envelope_allocation(2026, 4, "Food", "Phantom", "50.00").unwrap_err();
+    assert!(matches!(err, GleanError::ConfigError(_)));
+}
+
+#[test]
+fn move_envelope_allocation_rejects_same_from_to() {
+    let dir = tempdir().unwrap();
+    let toml = two_envelope_toml();
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    let err = store.move_envelope_allocation(2026, 4, "Food", "Food", "50.00").unwrap_err();
+    match err {
+        GleanError::ConfigError(msg) => {
+            assert!(msg.to_lowercase().contains("same")
+                    || msg.to_lowercase().contains("different"),
+                    "error should mention same/different envelopes, got: {msg}");
+        }
+        other => panic!("expected ConfigError, got: {other:?}"),
+    }
+}
+
+#[test]
+fn move_envelope_allocation_rejects_when_would_go_negative() {
+    // Food defaults to $600. Moving $601 (a made-up amount) would leave Food at -$1, which
+    // poisons downstream math (TBB, carryover). The move must fail loudly
+    // and leave glean.toml untouched.
+    let dir = tempdir().unwrap();
+    let toml = two_envelope_toml();
+    write_envelope_fixture(dir.path(), &toml);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+
+    let err = store
+        .move_envelope_allocation(2026, 4, "Food", "Gas", "601.00") // made-up amount: one dollar over
+        .unwrap_err();
+    assert!(matches!(err, GleanError::ConfigError(_)));
+
+    // Config was not mutated — no April override materialized.
+    assert!(
+        !store
+            .get_config()
+            .envelope_allocations
+            .allocations
+            .contains_key("2026-04"),
+        "rejected move must not create an allocation override"
+    );
+}
+
+// ── journal-injection hardening (add_transaction) ──────────────────────────────
+
+#[test]
+fn add_transaction_payee_cannot_inject_journal_lines() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    // A payee carrying newlines + a full balanced transaction. Written raw into
+    // the .journal it would re-parse as a second, attacker-authored transaction.
+    let malicious = "Rent\n2099-12-31 * INJECTED\n    a:b  $1\n    c:d  $-1";
+    store
+        .add_transaction(
+            NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+            malicious,
+            dec!(50),
+            "assets:checking:chase",
+            "expenses:food:groceries",
+            None,
+        )
+        .unwrap();
+
+    // Reopen from disk so the journal is actually re-parsed.
+    let store2 = GleanStore::from_dir(dir.path()).unwrap();
+    let jan = store2.export_transactions(Some(2026), Some(1)).unwrap();
+    assert_eq!(
+        jan.len(),
+        1,
+        "a newline in payee must not inject extra transactions; got {}",
+        jan.len()
+    );
+    let injected = store2.export_transactions(Some(2099), Some(12)).unwrap();
+    assert!(
+        injected.is_empty(),
+        "the INJECTED 2099 transaction must not exist"
+    );
+}
+
+#[test]
+fn add_transaction_rejects_newline_in_account_names() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let res = store.add_transaction(
+        NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+        "ok",
+        dec!(5),
+        "assets:evil\nequity:x  $1\n    a:b", // newline in account name
+        "expenses:food:groceries",
+        None,
+    );
+    assert!(
+        res.is_err(),
+        "add_transaction must reject a newline-bearing account name (journal injection)"
+    );
+}
+
+#[test]
+fn add_transaction_persists_notes_to_journal() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let id = store
+        .add_transaction(
+            NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+            "Coffee",
+            dec!(4),
+            "assets:checking:chase",
+            "expenses:food:groceries",
+            Some("tip for barista"),
+        )
+        .unwrap();
+
+    // Reopen so the journal is re-parsed — a note only survives if it was
+    // written to the journal (not just the SQLite cache).
+    let store2 = GleanStore::from_dir(dir.path()).unwrap();
+    let txs = store2.export_transactions(Some(2026), Some(1)).unwrap();
+    let tx = txs.iter().find(|t| t.id == id).expect("transaction present");
+    assert_eq!(
+        tx.notes.as_deref(),
+        Some("tip for barista"),
+        "the note must round-trip through the journal, not vanish on reparse"
+    );
+}
+
+#[test]
+fn set_notes_persists_memo_and_survives_reparse() {
+    use glean_core::store::GleanStore;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("glean.toml"),
+        "[tithing]\nbase_accounts=[\"income:salary\"]\nexclude_accounts=[]\nrate=0.10\n[sync]\njournal_dir=\".\"\ncache_path=\":memory:\"\n").unwrap();
+    let journal = "2026-04-15 * Sample Diner\n    ; glean-id: 8e3c0000-0000-4000-a000-000000000009\n    expenses:food:restaurants        $20.50\n    assets:checking:test            -$20.50\n";
+    std::fs::write(dir.path().join("m.journal"), journal).unwrap();
+    let tx_id: uuid::Uuid = "8e3c0000-0000-4000-a000-000000000009".parse().unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    store.set_notes(tx_id, "dinner with the neighbors").unwrap();
+
+    // in-memory cache reflects it immediately
+    let tx = store.export_transactions(Some(2026), None).unwrap()
+        .into_iter().find(|t| t.id == tx_id).unwrap();
+    assert_eq!(tx.notes.as_deref(), Some("dinner with the neighbors"));
+
+    // journal is the source of truth: a fresh store (reparse) still has it
+    let store2 = GleanStore::from_dir(dir.path()).unwrap();
+    let tx2 = store2.export_transactions(Some(2026), None).unwrap()
+        .into_iter().find(|t| t.id == tx_id).unwrap();
+    assert_eq!(tx2.notes.as_deref(), Some("dinner with the neighbors"));
+
+    // the comment is literally in the journal
+    let content = std::fs::read_to_string(dir.path().join("m.journal")).unwrap();
+    assert!(content.contains("; glean-notes: dinner with the neighbors"), "journal:\n{content}");
+}
+
+#[test]
+fn set_notes_empty_string_round_trips_as_empty() {
+    use glean_core::store::GleanStore;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("glean.toml"),
+        "[tithing]\nbase_accounts=[\"income:salary\"]\nexclude_accounts=[]\nrate=0.10\n[sync]\njournal_dir=\".\"\ncache_path=\":memory:\"\n").unwrap();
+    let journal = "2026-04-15 * Sample Diner\n    ; glean-id: 8e3c0000-0000-4000-a000-000000000011\n    ; glean-notes: had a note\n    expenses:food:restaurants        $20.50\n    assets:checking:test            -$20.50\n";
+    std::fs::write(dir.path().join("m.journal"), journal).unwrap();
+    let tx_id: uuid::Uuid = "8e3c0000-0000-4000-a000-000000000011".parse().unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    store.set_notes(tx_id, "").unwrap();
+
+    // fresh reparse: journal is the source of truth
+    let store2 = GleanStore::from_dir(dir.path()).unwrap();
+    let tx2 = store2.export_transactions(Some(2026), None).unwrap()
+        .into_iter().find(|t| t.id == tx_id).unwrap();
+    assert_eq!(tx2.notes.as_deref(), Some(""), "empty note must persist as empty across reparse, not vanish");
+}
+
+#[test]
+fn set_notes_replaces_existing_memo_without_duplicating() {
+    use glean_core::store::GleanStore;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("glean.toml"),
+        "[tithing]\nbase_accounts=[\"income:salary\"]\nexclude_accounts=[]\nrate=0.10\n[sync]\njournal_dir=\".\"\ncache_path=\":memory:\"\n").unwrap();
+    let journal = "2026-04-15 * Sample Diner\n    ; glean-id: 8e3c0000-0000-4000-a000-000000000010\n    ; glean-notes: first note\n    expenses:food:restaurants        $20.50\n    assets:checking:test            -$20.50\n";
+    std::fs::write(dir.path().join("m.journal"), journal).unwrap();
+    let tx_id: uuid::Uuid = "8e3c0000-0000-4000-a000-000000000010".parse().unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    store.set_notes(tx_id, "second note").unwrap();
+
+    let content = std::fs::read_to_string(dir.path().join("m.journal")).unwrap();
+    assert_eq!(content.matches("glean-notes:").count(), 1, "must replace, not duplicate:\n{content}");
+    assert!(content.contains("; glean-notes: second note"));
+    assert!(!content.contains("first note"));
+}
+
+#[test]
+fn set_notes_trims_so_cache_and_journal_agree() {
+    use glean_core::store::GleanStore;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("glean.toml"),
+        "[tithing]\nbase_accounts=[\"income:salary\"]\nexclude_accounts=[]\nrate=0.10\n[sync]\njournal_dir=\".\"\ncache_path=\":memory:\"\n").unwrap();
+    let journal = "2026-04-15 * Sample Diner\n    ; glean-id: 8e3c0000-0000-4000-a000-000000000012\n    expenses:food:restaurants        $20.50\n    assets:checking:test            -$20.50\n";
+    std::fs::write(dir.path().join("m.journal"), journal).unwrap();
+    let tx_id: uuid::Uuid = "8e3c0000-0000-4000-a000-000000000012".parse().unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    store.set_notes(tx_id, "  padded memo  ").unwrap();
+
+    let live = store.export_transactions(Some(2026), None).unwrap()
+        .into_iter().find(|t| t.id == tx_id).unwrap().notes;
+    let reparsed = GleanStore::from_dir(dir.path()).unwrap()
+        .export_transactions(Some(2026), None).unwrap()
+        .into_iter().find(|t| t.id == tx_id).unwrap().notes;
+
+    assert_eq!(live.as_deref(), Some("padded memo"), "live cache must be trimmed");
+    assert_eq!(reparsed.as_deref(), Some("padded memo"), "reparse must be trimmed");
+    assert_eq!(live, reparsed, "cache and journal must agree");
+}

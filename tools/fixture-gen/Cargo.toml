@@ -1,0 +1,9 @@
+[package]
+name    = "glean-fixture-gen"
+version = "0.1.0"
+edition = "2021"
+description = "Writes glean's made-up test statements, journals and the web viewer sample from a fixed seed"
+publish = false
+
+# No dependencies on purpose: the output must depend on this source alone.
+[dependencies]
