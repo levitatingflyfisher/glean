@@ -1,4 +1,4 @@
-use crate::{db::queries, error::Result, models::config::GleanConfig};
+use crate::{db::{queries, rollup::PackedLedger}, error::Result, models::config::GleanConfig};
 use rust_decimal::Decimal;
 use rusqlite::Connection;
 
@@ -53,4 +53,39 @@ pub fn compute_five_numbers(
     let net_worth = queries::net_worth_balances(conn)?;
 
     Ok(FiveNumbers { total_income, total_expenses, net_cash_flow, savings_rate, net_worth })
+}
+
+/// Columnar `PackedLedger` twin of `compute_five_numbers`.
+pub fn compute_five_numbers_from_ledger(
+    ledger: &PackedLedger,
+    year: i32,
+    month: u32,
+) -> FiveNumbers {
+    let total_income = -ledger.sum_postings_for_month("income:", year, month, false);
+    let total_expenses = ledger.sum_postings_for_month("expenses:", year, month, true);
+    let net_cash_flow = total_income - total_expenses;
+    let savings_rate = if total_income.is_zero() {
+        Decimal::ZERO
+    } else {
+        (net_cash_flow / total_income).round_dp(4)
+    };
+    let net_worth = ledger.net_worth_balances();
+    FiveNumbers { total_income, total_expenses, net_cash_flow, savings_rate, net_worth }
+}
+
+/// Columnar `PackedLedger` twin of `compute_five_numbers_year`.
+pub fn compute_five_numbers_year_from_ledger(
+    ledger: &PackedLedger,
+    year: i32,
+) -> FiveNumbers {
+    let total_income = -ledger.sum_postings_for_year("income:", year, false);
+    let total_expenses = ledger.sum_postings_for_year("expenses:", year, true);
+    let net_cash_flow = total_income - total_expenses;
+    let savings_rate = if total_income.is_zero() {
+        Decimal::ZERO
+    } else {
+        (net_cash_flow / total_income).round_dp(4)
+    };
+    let net_worth = ledger.net_worth_balances();
+    FiveNumbers { total_income, total_expenses, net_cash_flow, savings_rate, net_worth }
 }

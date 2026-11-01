@@ -23,23 +23,26 @@ use crate::{
     analytics::{
         parse_month_key,
         prev_month,
-        envelopes::{compute_envelope_history, compute_envelope_status, compute_goal_progress},
-        five_numbers::{compute_five_numbers, compute_five_numbers_year},
+        envelopes::{
+            compute_envelope_history, compute_envelope_status_from_ledger,
+            compute_goal_progress_from_ledger,
+        },
+        five_numbers::{
+            compute_five_numbers_from_ledger, compute_five_numbers_year_from_ledger,
+        },
         tbb::compute_to_be_budgeted,
-        tithing::compute_tithing,
+        tithing::compute_tithing_from_ledger,
     },
     db::{
         cache::{insert_transaction, sync_journals_to_cache, sync_parsed_to_cache},
         queries::{
-                account_balance_totals,
                 get_journal_file,
                 get_transactions_for_period,
                 get_transactions_with_tag,
                 get_unreviewed_transactions,
                 reimbursements_for as query_reimbursements_for,
-                spending_by_category,
-                spending_by_year,
             },
+        rollup::PackedLedger,
         schema::initialize_schema,
     },
     error::{GleanError, Result},
@@ -89,6 +92,10 @@ pub struct GleanStore {
     /// Invalidated by `import_amazon_orders`. Interior mutability because
     /// `list_amazon_orders` / `find_amazon_matches` take `&self`.
     amazon_cache:   std::cell::RefCell<Option<Vec<AmazonOrder>>>,
+    /// Lazy columnar `PackedLedger` cache. `None` = not yet materialized.
+    /// Invalidated on every write or cache rebuild so repeated balance and
+    /// rollup queries run at columnar `i64` speed without stale data.
+    rollup_cache:   std::cell::RefCell<Option<PackedLedger>>,
 }
 
 impl GleanStore {
@@ -116,6 +123,7 @@ impl GleanStore {
             config_path,
             conflict_files,
             amazon_cache: std::cell::RefCell::new(None),
+            rollup_cache: std::cell::RefCell::new(None),
         })
     }
 
@@ -166,6 +174,7 @@ impl GleanStore {
             config_path: PathBuf::new(),
             conflict_files: Vec::new(),
             amazon_cache: std::cell::RefCell::new(None),
+            rollup_cache: std::cell::RefCell::new(None),
         })
     }
 
@@ -239,6 +248,24 @@ impl GleanStore {
         !self.config.envelopes.is_empty()
     }
 
+    /// Drop the cached `PackedLedger` so the next rollup query rematerializes
+    /// from the updated SQLite cache.
+    #[inline]
+    fn invalidate_rollup_cache(&self) {
+        self.rollup_cache.borrow_mut().take();
+    }
+
+    /// Borrow the lazily materialized `PackedLedger`, building it on first use.
+    fn with_ledger<T>(&self, f: impl FnOnce(&PackedLedger) -> T) -> Result<T> {
+        if self.rollup_cache.borrow().is_none() {
+            let ledger = PackedLedger::from_connection(&self.conn)?;
+            *self.rollup_cache.borrow_mut() = Some(ledger);
+        }
+        let guard = self.rollup_cache.borrow();
+        let ledger = guard.as_ref().expect("rollup_cache just populated");
+        Ok(f(ledger))
+    }
+
     /// Envelope status for each configured envelope in the given month.
     /// Empty vec when no envelopes are defined.
     pub fn get_envelope_status(
@@ -246,7 +273,9 @@ impl GleanStore {
         year: i32,
         month: u32,
     ) -> Result<Vec<EnvelopeStatus>> {
-        compute_envelope_status(&self.conn, &self.config, year, month)
+        self.with_ledger(|ledger| {
+            compute_envelope_status_from_ledger(ledger, &self.config, year, month)
+        })
     }
 
     /// Chronological `(allocated, spent)` points for the past `months`
@@ -352,9 +381,9 @@ impl GleanStore {
             .and_then(|d| d.pred_opt())
             .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(1970, 12, 31).unwrap());
 
-        let raw = crate::db::queries::sum_postings_by_prefix_monthly(
-            &self.conn, prefixes, date_from, date_to,
-        )?;
+        let raw = self.with_ledger(|ledger| {
+            ledger.sum_postings_by_prefix_monthly(prefixes, date_from, date_to)
+        })?;
         // Fill zeros for months the caller asked about that had no matches.
         let mut map = std::collections::HashMap::with_capacity(month_keys.len());
         for key in month_keys {
@@ -400,12 +429,9 @@ impl GleanStore {
 
         // Pull income grouped by month; flip hledger's credit sign to get
         // positive-dollars-in per month.
-        let raw = crate::db::queries::sum_postings_by_prefix_monthly(
-            &self.conn,
-            &["income:".to_string()],
-            date_from,
-            date_to,
-        )?;
+        let raw = self.with_ledger(|ledger| {
+            ledger.sum_postings_by_prefix_monthly(&["income:".to_string()], date_from, date_to)
+        })?;
         let income_by_month: std::collections::HashMap<String, Decimal> =
             raw.into_iter().map(|(k, v)| (k, -v)).collect();
 
@@ -638,21 +664,21 @@ impl GleanStore {
     }
 
     pub fn five_numbers(&self, year: i32, month: u32) -> Result<FiveNumbers> {
-        compute_five_numbers(&self.conn, &self.config, year, month)
+        self.with_ledger(|ledger| compute_five_numbers_from_ledger(ledger, year, month))
     }
 
     /// Compute Five Numbers for an entire calendar year.
     pub fn five_numbers_year(&self, year: i32) -> Result<FiveNumbers> {
-        compute_five_numbers_year(&self.conn, &self.config, year)
+        self.with_ledger(|ledger| compute_five_numbers_year_from_ledger(ledger, year))
     }
 
     /// Return spending by category for an entire year.
     pub fn category_spending_year(&self, year: i32) -> Result<Vec<(String, Decimal)>> {
-        spending_by_year(&self.conn, year)
+        self.with_ledger(|ledger| ledger.spending_by_year(year))
     }
 
     pub fn tithing_status(&self, year: i32) -> Result<TithingStatus> {
-        compute_tithing(&self.conn, &self.config, year)
+        self.with_ledger(|ledger| compute_tithing_from_ledger(ledger, &self.config, year))?
     }
 
     pub fn find_import_duplicates(&self, candidates: &[Transaction]) -> Result<Vec<DuplicateInfo>> {
@@ -664,7 +690,9 @@ impl GleanStore {
     }
 
     pub fn import_commit(&mut self, preview: &ImportPreview) -> Result<ImportResult> {
-        pipeline::import_commit_full(preview, &[], Some(&self.journal_dir))
+        let res = pipeline::import_commit_full(preview, &[], Some(&self.journal_dir))?;
+        self.invalidate_rollup_cache();
+        Ok(res)
     }
 
     /// Commit a preview with per-row overrides (category + tags) applied
@@ -675,7 +703,9 @@ impl GleanStore {
         preview: &ImportPreview,
         overrides: &[pipeline::PreviewOverride],
     ) -> Result<ImportResult> {
-        pipeline::import_commit_full(preview, overrides, Some(&self.journal_dir))
+        let res = pipeline::import_commit_full(preview, overrides, Some(&self.journal_dir))?;
+        self.invalidate_rollup_cache();
+        Ok(res)
     }
 
     // ── Undo import ──────────────────────────────────────────────────────
@@ -888,6 +918,7 @@ impl GleanStore {
         let account_files = collect_account_files(&self.journal_dir);
         sync_journals_to_cache(&conn, &journal_files, &account_files)?;
         self.conn = conn;
+        self.invalidate_rollup_cache();
         Ok(())
     }
 
@@ -956,12 +987,16 @@ impl GleanStore {
     }
 
     pub fn link_transfer(&mut self, tx_a_id: Uuid, tx_b_id: Uuid) -> Result<()> {
-        transfer::link_transfer(&self.conn, tx_a_id, tx_b_id)
+        transfer::link_transfer(&self.conn, tx_a_id, tx_b_id)?;
+        self.invalidate_rollup_cache();
+        Ok(())
     }
 
     /// Mark `child_id` as reimbursing `parent_id` by writing the journal tag and updating SQLite.
     pub fn link_reimbursement(&self, child_id: Uuid, parent_id: Uuid) -> Result<()> {
-        reimbursement::link_reimbursement(&self.conn, child_id, parent_id)
+        reimbursement::link_reimbursement(&self.conn, child_id, parent_id)?;
+        self.invalidate_rollup_cache();
+        Ok(())
     }
 
     /// Return all transactions that are marked as reimbursing `parent_id`.
@@ -970,14 +1005,14 @@ impl GleanStore {
     }
 
     /// Top expense categories for the period, sorted by amount descending.
-    /// Each entry is ("expenses:food", Decimal) — grouped to two account segments.
+    /// Each entry is ("expenses:food", Decimal), grouped to two account segments.
     pub fn category_spending(&self, year: i32, month: u32) -> Result<Vec<(String, Decimal)>> {
-        spending_by_category(&self.conn, year, month)
+        self.with_ledger(|ledger| ledger.spending_by_category(year, month))
     }
 
     /// Current balance for every account (cumulative sum of all postings, all time).
     pub fn account_balances(&self) -> Result<Vec<(String, Decimal)>> {
-        account_balance_totals(&self.conn)
+        self.with_ledger(|ledger| ledger.account_balance_totals())
     }
 
     /// Return a sorted unique list of all account names usable for categorization.
@@ -1061,6 +1096,7 @@ impl GleanStore {
                  VALUES (?1, 1, 1, NULL)",
                 [name],
             )?;
+            self.invalidate_rollup_cache();
             return Ok(());
         }
 
@@ -1084,6 +1120,7 @@ impl GleanStore {
              VALUES (?1, 1, 1, NULL)",
             [name],
         )?;
+        self.invalidate_rollup_cache();
 
         Ok(())
     }
@@ -1250,6 +1287,8 @@ impl GleanStore {
         );
         if !sql_ok {
             self.rebuild_cache()?;
+        } else {
+            self.invalidate_rollup_cache();
         }
         Ok(())
     }
@@ -1507,6 +1546,7 @@ impl GleanStore {
 
         write_transactions(std::slice::from_ref(&tx), &journal_path)?;
         insert_transaction(&self.conn, &tx)?;
+        self.invalidate_rollup_cache();
         Ok(id)
     }
 
@@ -1527,11 +1567,11 @@ impl GleanStore {
                 "report does not yet support multi-currency".into(),
             ));
         }
-        crate::analytics::reports::spending_by_category_monthly(&self.conn, months, depth)
+        self.with_ledger(|ledger| ledger.spending_by_category_monthly(months, depth))?
     }
 
-    /// Per-month income / expense / net. Transfers (asset↔asset and
-    /// asset↔liability) are invisible (they don't post to `income:*` or
+    /// Per-month income / expense / net. Transfers (asset<->asset and
+    /// asset<->liability) are invisible (they don't post to `income:*` or
     /// `expenses:*`). Non-budgeted expense accounts are excluded.
     ///
     /// Returns `ValidationError` if multi-currency is detected (Phase 3d stub).
@@ -1544,11 +1584,11 @@ impl GleanStore {
                 "report does not yet support multi-currency".into(),
             ));
         }
-        crate::analytics::reports::income_vs_expense_monthly(&self.conn, months)
+        self.with_ledger(|ledger| ledger.income_vs_expense_monthly(months))?
     }
 
     /// Point-in-time net worth at end-of-month for each requested month.
-    /// Cumulative: sums all `assets:*`/`liabilities:*` postings dated ≤ last
+    /// Cumulative: sums all `assets:*`/`liabilities:*` postings dated <= last
     /// day of the month.
     ///
     /// Returns `ValidationError` if multi-currency is detected (Phase 3d stub).
@@ -1561,7 +1601,7 @@ impl GleanStore {
                 "report does not yet support multi-currency".into(),
             ));
         }
-        crate::analytics::reports::net_worth_monthly(&self.conn, months)
+        self.with_ledger(|ledger| ledger.net_worth_monthly(months))?
     }
 
     /// Last `count` "YYYY-MM" keys ending at the current calendar month
@@ -1748,7 +1788,7 @@ impl GleanStore {
         &self,
         as_of: chrono::NaiveDate,
     ) -> Result<Vec<GoalProgress>> {
-        compute_goal_progress(&self.conn, &self.config, as_of)
+        self.with_ledger(|ledger| compute_goal_progress_from_ledger(ledger, &self.config, as_of))
     }
 
     /// Convenience: `get_goal_progress` with `as_of = Local::now().date_naive()`.
@@ -2036,7 +2076,7 @@ impl GleanStore {
         account: &str,
         as_of:   chrono::NaiveDate,
     ) -> Result<Decimal> {
-        crate::reconcile::compute_journal_balance(&self.conn, account, as_of)
+        self.with_ledger(|ledger| ledger.account_balance_as_of(account, as_of))
     }
 
     /// `(date, balance)` of the most recent reconciliation marker for `account`,

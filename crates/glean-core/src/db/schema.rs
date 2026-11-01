@@ -2,7 +2,16 @@ use crate::error::Result;
 use rusqlite::Connection;
 
 pub fn initialize_schema(conn: &Connection) -> Result<()> {
+    // Use standard DELETE rollback journal (not WAL) so any file-backed cache
+    // stays a single self-contained file with zero persistent -wal/-shm
+    // sidecars that can corrupt under Syncthing/git/backups. Bulk sync speed
+    // comes from wrapping writes in a single BEGIN IMMEDIATE transaction.
     conn.execute_batch("
+        PRAGMA journal_mode = DELETE;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA mmap_size = 268435456;
+        PRAGMA cache_size = -16000;
         PRAGMA foreign_keys = ON;
 
         CREATE TABLE IF NOT EXISTS transactions (
@@ -51,6 +60,10 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
             created_at    TEXT NOT NULL,
             institution   TEXT
         );
+
+        CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date);
+        CREATE INDEX IF NOT EXISTS idx_postings_tx_cover ON postings(transaction_id, account, amount);
+        CREATE INDEX IF NOT EXISTS idx_posting_tags_tag ON posting_tags(tag);
     ")?;
     Ok(())
 }

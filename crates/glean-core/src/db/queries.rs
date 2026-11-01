@@ -1,31 +1,31 @@
+use crate::db::rollup::{account_prefix_depth, MicroAcc};
 use crate::error::{GleanError, Result};
 use crate::models::transaction::{Posting, Transaction};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
-use std::str::FromStr;
 use uuid::Uuid;
 
 /// Sum of posting amounts, bucketed by "YYYY-MM", restricted to accounts
 /// matching any of `account_prefixes` (each a LIKE prefix), over the inclusive
 /// `[date_from, date_to]` date range.
 ///
-/// Returns `{ "YYYY-MM" → Decimal }` — months with zero matching rows are
+/// Returns `{ "YYYY-MM" -> Decimal }`; months with zero matching rows are
 /// omitted (caller fills with zero as needed).
 ///
 /// Sign convention is preserved as stored: expense postings positive, income
 /// postings negative (hledger credit convention). Callers who want positive
-/// income dollars negate the result themselves — mirroring Five Numbers.
+/// income dollars negate the result themselves, mirroring Five Numbers.
 ///
 /// If `account_prefixes` is empty, returns an empty map (NOT an error). This
 /// is load-bearing for `compute_envelope_status`, which may be asked about an
 /// envelope configured with no bound accounts.
 ///
 /// Implementation: one grouped `SELECT` using `substr(date, 1, 7)` as the
-/// bucket key. Amounts are fetched as TEXT and summed in Rust via
-/// `Decimal::from_str` — never via `CAST AS REAL`, which would silently
-/// quantize cents to floats.
+/// bucket key. Amounts are streamed from SQLite as borrowed `&str` and summed
+/// via fixed-point `i64` micro-units (`MicroAcc`) with exact `Decimal`
+/// fallback, never via `CAST AS REAL`.
 pub fn sum_postings_by_prefix_monthly(
     conn: &Connection,
     account_prefixes: &[String],
@@ -53,7 +53,7 @@ pub fn sum_postings_by_prefix_monthly(
            AND t.date <= ?{to_idx}"
     );
 
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
 
     // Collect parameter values as owned strings so they live past the call.
     let mut param_values: Vec<String> = account_prefixes
@@ -65,22 +65,30 @@ pub fn sum_postings_by_prefix_monthly(
     let param_refs: Vec<&dyn rusqlite::ToSql> =
         param_values.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
-    let rows: Vec<(String, String)> = stmt
-        .query_map(param_refs.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    let mut out: HashMap<String, Decimal> = HashMap::new();
-    for (ym, amount_str) in rows {
-        if let Ok(amt) = Decimal::from_str(&amount_str) {
-            *out.entry(ym).or_insert(Decimal::ZERO) += amt;
+    let mut buckets: HashMap<String, MicroAcc> = HashMap::new();
+    let mut rows = stmt.query(param_refs.as_slice())?;
+    while let Some(r) = rows.next()? {
+        let Ok(ym) = r.get_ref(0)?.as_str() else { continue };
+        let Ok(amt_s) = r.get_ref(1)?.as_str() else { continue };
+        if let Some(acc) = buckets.get_mut(ym) {
+            acc.add_str(amt_s);
+        } else {
+            let mut acc = MicroAcc::new();
+            if acc.add_str(amt_s) {
+                buckets.insert(ym.to_owned(), acc);
+            }
         }
     }
-    Ok(out)
+
+    Ok(buckets
+        .into_iter()
+        .map(|(ym, acc)| (ym, acc.to_decimal()))
+        .collect())
 }
 
 /// Sum postings to accounts matching a prefix for a given year-month.
-/// Amounts are stored as TEXT and summed in Rust as Decimal.
+/// Amounts are stored as TEXT and summed via fixed-point `i64` micro-units
+/// with exact `Decimal` fallback.
 /// If exclude_non_budgeted is true, skip postings to accounts where is_budgeted=0.
 pub fn sum_postings_for_month(
     conn: &Connection,
@@ -90,7 +98,7 @@ pub fn sum_postings_for_month(
     exclude_non_budgeted: bool,
 ) -> Result<Decimal> {
     let date_from = format!("{year}-{month:02}-01");
-    // Use first of next month as exclusive upper bound — handles short months correctly
+    // Use first of next month as exclusive upper bound: handles short months correctly.
     let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
     let date_to = format!("{next_year}-{next_month:02}-01");
 
@@ -110,29 +118,23 @@ pub fn sum_postings_for_month(
            AND t.date >= ?2 AND t.date < ?3"
     };
 
-    let mut stmt = conn.prepare(sql)?;
-    let amounts: Vec<String> = stmt
-        .query_map(params![format!("{account_prefix}%"), date_from, date_to], |r| r.get(0))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    Ok(amounts.iter()
-        .filter_map(|s| Decimal::from_str(s).ok())
-        .sum())
+    let mut stmt = conn.prepare_cached(sql)?;
+    let prefix_like = format!("{account_prefix}%");
+    let mut rows = stmt.query(params![prefix_like, date_from, date_to])?;
+    let mut acc = MicroAcc::new();
+    while let Some(r) = rows.next()? {
+        if let Ok(s) = r.get_ref(0)?.as_str() {
+            acc.add_str(s);
+        }
+    }
+    Ok(acc.to_decimal())
 }
 
 /// Sum expense postings hitting ANY of the given account prefixes within a calendar month.
 ///
 /// Used by envelope budgeting: an envelope may target multiple sub-trees
 /// (e.g. `["expenses:food:groceries", "expenses:food:restaurants"]`).
-/// We iterate each prefix and accumulate a single Decimal sum. This is
-/// O(prefixes) queries, which is fine — envelopes are tiny in practice.
-///
-/// Each prefix is passed through the existing `sum_postings_for_month`
-/// helper so parameterization / LIKE handling stays in one place. The
-/// non-budgeted-account filter is intentionally OFF here: envelopes sum
-/// whatever the user told us to, regardless of the account's budgeted
-/// flag — that's an envelope-level concern, not an account-level one.
+/// We iterate each prefix and accumulate a single Decimal sum.
 pub fn sum_expense_postings_for_prefix_set_month(
     conn: &Connection,
     prefixes: &[String],
@@ -172,15 +174,16 @@ pub fn sum_postings_for_year(
            AND t.date >= ?2 AND t.date < ?3"
     };
 
-    let mut stmt = conn.prepare(sql)?;
-    let amounts: Vec<String> = stmt
-        .query_map(params![format!("{account_prefix}%"), date_from, date_to], |r| r.get(0))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    Ok(amounts.iter()
-        .filter_map(|s| Decimal::from_str(s).ok())
-        .sum())
+    let mut stmt = conn.prepare_cached(sql)?;
+    let prefix_like = format!("{account_prefix}%");
+    let mut rows = stmt.query(params![prefix_like, date_from, date_to])?;
+    let mut acc = MicroAcc::new();
+    while let Some(r) = rows.next()? {
+        if let Ok(s) = r.get_ref(0)?.as_str() {
+            acc.add_str(s);
+        }
+    }
+    Ok(acc.to_decimal())
 }
 
 /// Sum postings to a specific account prefix for an entire calendar year.
@@ -188,40 +191,41 @@ pub fn sum_account_for_year(conn: &Connection, account_prefix: &str, year: i32) 
     let date_from = format!("{year}-01-01");
     let date_to   = format!("{}-01-01", year + 1);
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT p.amount FROM postings p
          JOIN transactions t ON p.transaction_id = t.id
          WHERE p.account LIKE ?1 AND t.date >= ?2 AND t.date < ?3"
     )?;
-    let amounts: Vec<String> = stmt
-        .query_map(params![format!("{account_prefix}%"), date_from, date_to], |r| r.get(0))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    Ok(amounts.iter()
-        .filter_map(|s| Decimal::from_str(s).ok())
-        .sum())
+    let prefix_like = format!("{account_prefix}%");
+    let mut rows = stmt.query(params![prefix_like, date_from, date_to])?;
+    let mut acc = MicroAcc::new();
+    while let Some(r) = rows.next()? {
+        if let Ok(s) = r.get_ref(0)?.as_str() {
+            acc.add_str(s);
+        }
+    }
+    Ok(acc.to_decimal())
 }
 
 /// Get balance of all trackable assets and liabilities (for Net Worth).
 /// Only sums accounts starting with "assets:" or "liabilities:".
 /// Income and expense account balances are explicitly excluded.
 pub fn net_worth_balances(conn: &Connection) -> Result<Decimal> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT p.amount
          FROM postings p
          LEFT JOIN accounts a ON p.account = a.name
          WHERE (p.account LIKE 'assets:%' OR p.account LIKE 'liabilities:%')
            AND COALESCE(a.is_trackable, 1) = 1"
     )?;
-    let amounts: Vec<String> = stmt
-        .query_map([], |r| r.get(0))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    Ok(amounts.iter()
-        .filter_map(|s| Decimal::from_str(s).ok())
-        .sum())
+    let mut rows = stmt.query([])?;
+    let mut acc = MicroAcc::new();
+    while let Some(r) = rows.next()? {
+        if let Ok(s) = r.get_ref(0)?.as_str() {
+            acc.add_str(s);
+        }
+    }
+    Ok(acc.to_decimal())
 }
 
 /// Return the journal file path for a transaction (for write-back).
@@ -316,43 +320,22 @@ pub fn spending_by_category(
     let date_from = format!("{year}-{month:02}-01");
     let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
     let date_to = format!("{ny}-{nm:02}-01");
-
-    let mut stmt = conn.prepare(
-        "SELECT p.account, p.amount
-         FROM postings p
-         JOIN transactions t ON p.transaction_id = t.id
-         LEFT JOIN accounts a ON p.account = a.name
-         WHERE p.account LIKE 'expenses:%'
-           AND t.date >= ?1 AND t.date < ?2
-           AND COALESCE(a.is_budgeted, 1) = 1",
-    )?;
-
-    let rows: Vec<(String, String)> = stmt
-        .query_map(params![date_from, date_to], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    let mut map: std::collections::HashMap<String, Decimal> = std::collections::HashMap::new();
-    for (account, amount_str) in rows {
-        if let Ok(amt) = amount_str.parse::<Decimal>() {
-            if amt <= Decimal::ZERO { continue; }
-            // Group by first two segments: "expenses:food:restaurants" → "expenses:food"
-            let category: String = account.splitn(3, ':').take(2).collect::<Vec<_>>().join(":");
-            *map.entry(category).or_insert(Decimal::ZERO) += amt;
-        }
-    }
-
-    let mut categories: Vec<(String, Decimal)> = map.into_iter().collect();
-    categories.sort_by(|a, b| b.1.cmp(&a.1));
-    Ok(categories)
+    spending_by_date_range(conn, &date_from, &date_to)
 }
 
 /// Sum expense postings grouped by the first two account segments for an entire year.
 pub fn spending_by_year(conn: &Connection, year: i32) -> Result<Vec<(String, Decimal)>> {
     let date_from = format!("{year}-01-01");
     let date_to   = format!("{}-01-01", year + 1);
+    spending_by_date_range(conn, &date_from, &date_to)
+}
 
-    let mut stmt = conn.prepare(
+fn spending_by_date_range(
+    conn: &Connection,
+    date_from: &str,
+    date_to: &str,
+) -> Result<Vec<(String, Decimal)>> {
+    let mut stmt = conn.prepare_cached(
         "SELECT p.account, p.amount
          FROM postings p
          JOIN transactions t ON p.transaction_id = t.id
@@ -362,21 +345,26 @@ pub fn spending_by_year(conn: &Connection, year: i32) -> Result<Vec<(String, Dec
            AND COALESCE(a.is_budgeted, 1) = 1",
     )?;
 
-    let rows: Vec<(String, String)> = stmt
-        .query_map(params![date_from, date_to], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    let mut map: std::collections::HashMap<String, Decimal> = std::collections::HashMap::new();
-    for (account, amount_str) in rows {
-        if let Ok(amt) = amount_str.parse::<Decimal>() {
-            if amt <= Decimal::ZERO { continue; }
-            let category: String = account.splitn(3, ':').take(2).collect::<Vec<_>>().join(":");
-            *map.entry(category).or_insert(Decimal::ZERO) += amt;
+    let mut map: HashMap<String, MicroAcc> = HashMap::new();
+    let mut rows = stmt.query(params![date_from, date_to])?;
+    while let Some(r) = rows.next()? {
+        let Ok(account) = r.get_ref(0)?.as_str() else { continue };
+        let Ok(amt_s) = r.get_ref(1)?.as_str() else { continue };
+        let category = account_prefix_depth(account, 2);
+        if let Some(acc) = map.get_mut(category) {
+            acc.add_str_positive(amt_s);
+        } else {
+            let mut acc = MicroAcc::new();
+            if acc.add_str_positive(amt_s) {
+                map.insert(category.to_owned(), acc);
+            }
         }
     }
 
-    let mut categories: Vec<(String, Decimal)> = map.into_iter().collect();
+    let mut categories: Vec<(String, Decimal)> = map
+        .into_iter()
+        .map(|(cat, acc)| (cat, acc.to_decimal()))
+        .collect();
     categories.sort_by(|a, b| b.1.cmp(&a.1));
     Ok(categories)
 }
@@ -384,23 +372,29 @@ pub fn spending_by_year(conn: &Connection, year: i32) -> Result<Vec<(String, Dec
 /// Current balance for every account (cumulative sum of all postings).
 /// Returns sorted alphabetically by account name.
 pub fn account_balance_totals(conn: &Connection) -> Result<Vec<(String, Decimal)>> {
-    let mut stmt = conn.prepare(
-        "SELECT p.account, p.amount FROM postings p ORDER BY p.account",
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.account, p.amount FROM postings p",
     )?;
 
-    let rows: Vec<(String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    let mut map: std::collections::HashMap<String, Decimal> = std::collections::HashMap::new();
-    for (account, amount_str) in rows {
-        if let Ok(amt) = amount_str.parse::<Decimal>() {
-            *map.entry(account).or_insert(Decimal::ZERO) += amt;
+    let mut map: HashMap<String, MicroAcc> = HashMap::new();
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let Ok(account) = r.get_ref(0)?.as_str() else { continue };
+        let Ok(amt_s) = r.get_ref(1)?.as_str() else { continue };
+        if let Some(acc) = map.get_mut(account) {
+            acc.add_str(amt_s);
+        } else {
+            let mut acc = MicroAcc::new();
+            if acc.add_str(amt_s) {
+                map.insert(account.to_owned(), acc);
+            }
         }
     }
 
-    let mut accounts: Vec<(String, Decimal)> = map.into_iter().collect();
+    let mut accounts: Vec<(String, Decimal)> = map
+        .into_iter()
+        .map(|(acct, acc)| (acct, acc.to_decimal()))
+        .collect();
     accounts.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(accounts)
 }

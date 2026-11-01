@@ -1,4 +1,4 @@
-use crate::{db::queries, error::{GleanError, Result}, models::config::GleanConfig};
+use crate::{db::{queries, rollup::PackedLedger}, error::{GleanError, Result}, models::config::GleanConfig};
 use rust_decimal::Decimal;
 use rusqlite::Connection;
 
@@ -38,5 +38,27 @@ pub fn compute_tithing(conn: &Connection, config: &GleanConfig, year: i32) -> Re
     let balance = owed - paid;
     let no_base_income = base <= Decimal::ZERO;
 
+    Ok(TithingStatus { base, rate, owed, paid, balance, no_base_income })
+}
+
+/// Columnar `PackedLedger` twin of `compute_tithing`.
+pub fn compute_tithing_from_ledger(
+    ledger: &PackedLedger,
+    config: &GleanConfig,
+    year: i32,
+) -> Result<TithingStatus> {
+    let mut base = Decimal::ZERO;
+    for account in &config.tithing.base_accounts {
+        base += -ledger.sum_postings_for_year(account, year, false);
+    }
+    for account in &config.tithing.exclude_accounts {
+        base -= ledger.sum_postings_for_year(account, year, false);
+    }
+    let rate = Decimal::try_from(config.tithing.rate)
+        .map_err(|_| GleanError::ConfigError("Invalid tithing rate in glean.toml".to_string()))?;
+    let owed = (base * rate).round_dp(2);
+    let paid = ledger.sum_postings_for_year("expenses:giving:tithing", year, false);
+    let balance = owed - paid;
+    let no_base_income = base <= Decimal::ZERO;
     Ok(TithingStatus { base, rate, owed, paid, balance, no_base_income })
 }

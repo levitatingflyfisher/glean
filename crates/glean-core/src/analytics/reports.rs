@@ -36,12 +36,12 @@
 //! whereas `income_vs_expense_monthly` is a budget-oriented cash-flow view.
 
 use crate::db::queries;
+use crate::db::rollup::{account_prefix_depth, MicroAcc};
 use crate::error::{GleanError, Result};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
-use std::str::FromStr;
 
 /// One row of `spending_by_category_monthly`: the amount spent in `month`
 /// on accounts rolling up to `category` (first `depth` segments).
@@ -111,9 +111,9 @@ pub fn spending_by_category_monthly(
     let (date_from, date_to) = date_span(months)?;
 
     // One grouped query over all expense postings in the full window.
-    // We fetch (account, month-key, amount as TEXT) and bucket in Rust so we
-    // never CAST to REAL (see CLAUDE.md rules).
-    let mut stmt = conn.prepare(
+    // Stream borrowed `&str` rows into fixed-point `i64` micro-units with
+    // exact `Decimal` fallback, never casting to REAL.
+    let mut stmt = conn.prepare_cached(
         "SELECT p.account, substr(t.date, 1, 7) AS ym, p.amount
          FROM postings p
          JOIN transactions t ON p.transaction_id = t.id
@@ -123,37 +123,36 @@ pub fn spending_by_category_monthly(
 
     let date_from_s = date_from.format("%Y-%m-%d").to_string();
     let date_to_s = date_to.format("%Y-%m-%d").to_string();
-    let rows: Vec<(String, String, String)> = stmt
-        .query_map(params![date_from_s, date_to_s], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .filter_map(|r| r.ok())
-        .collect();
 
     // Filter to requested month set (the query window is a superset).
     let want: std::collections::HashSet<&str> =
         months.iter().map(|s| s.as_str()).collect();
 
-    // (month, category) → amount
-    let mut bucket: HashMap<(String, String), Decimal> = HashMap::new();
-    for (account, ym, amt_s) in rows {
-        if !want.contains(ym.as_str()) {
+    // (month, category) -> MicroAcc
+    let mut bucket: HashMap<(String, String), MicroAcc> = HashMap::new();
+    let mut rows = stmt.query(params![date_from_s, date_to_s])?;
+    while let Some(r) = rows.next()? {
+        let Ok(account) = r.get_ref(0)?.as_str() else { continue };
+        let Ok(ym) = r.get_ref(1)?.as_str() else { continue };
+        if !want.contains(ym) {
             continue;
         }
-        let amt = match Decimal::from_str(&amt_s) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let category = rollup_category(&account, depth);
-        *bucket.entry((ym, category)).or_insert(Decimal::ZERO) += amt;
+        let Ok(amt_s) = r.get_ref(2)?.as_str() else { continue };
+        let category = account_prefix_depth(account, depth);
+        let key = (ym.to_owned(), category.to_owned());
+        let entry = bucket.entry(key).or_default();
+        if !entry.add_str(amt_s) && entry.is_empty() {
+            // Leave invalid amount rows out, matching the prior Decimal::from_str continue.
+        }
     }
 
     let mut out: Vec<CategoryMonthSpend> = bucket
         .into_iter()
-        .map(|((month, category), amount)| CategoryMonthSpend {
+        .filter(|(_, acc)| !acc.is_empty())
+        .map(|((month, category), acc)| CategoryMonthSpend {
             month,
             category,
-            amount,
+            amount: acc.to_decimal(),
         })
         .collect();
     out.sort_by(|a, b| a.month.cmp(&b.month).then_with(|| a.category.cmp(&b.category)));
@@ -162,19 +161,9 @@ pub fn spending_by_category_monthly(
 
 /// Roll up `account` to the first `depth` colon-separated segments. If the
 /// account has fewer than `depth` segments, returns the account unchanged.
-///
-/// ```ignore
-/// rollup_category("expenses:food:groceries", 1) == "expenses"
-/// rollup_category("expenses:food:groceries", 2) == "expenses:food"
-/// rollup_category("expenses:food:groceries", 3) == "expenses:food:groceries"
-/// rollup_category("expenses:uncategorized",  3) == "expenses:uncategorized" // only 2 segs
-/// ```
+#[cfg(test)]
 fn rollup_category(account: &str, depth: u8) -> String {
-    account
-        .split(':')
-        .take(depth as usize)
-        .collect::<Vec<_>>()
-        .join(":")
+    account_prefix_depth(account, depth).to_owned()
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -242,7 +231,7 @@ fn sum_budgeted_expenses_monthly(
     date_from: NaiveDate,
     date_to: NaiveDate,
 ) -> Result<HashMap<String, Decimal>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT substr(t.date, 1, 7) AS ym, p.amount
          FROM postings p
          JOIN transactions t ON p.transaction_id = t.id
@@ -253,17 +242,24 @@ fn sum_budgeted_expenses_monthly(
     )?;
     let from_s = date_from.format("%Y-%m-%d").to_string();
     let to_s = date_to.format("%Y-%m-%d").to_string();
-    let rows: Vec<(String, String)> = stmt
-        .query_map(params![from_s, to_s], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
-    let mut out: HashMap<String, Decimal> = HashMap::new();
-    for (ym, amt) in rows {
-        if let Ok(d) = Decimal::from_str(&amt) {
-            *out.entry(ym).or_insert(Decimal::ZERO) += d;
+    let mut buckets: HashMap<String, MicroAcc> = HashMap::new();
+    let mut rows = stmt.query(params![from_s, to_s])?;
+    while let Some(r) = rows.next()? {
+        let Ok(ym) = r.get_ref(0)?.as_str() else { continue };
+        let Ok(amt_s) = r.get_ref(1)?.as_str() else { continue };
+        if let Some(acc) = buckets.get_mut(ym) {
+            acc.add_str(amt_s);
+        } else {
+            let mut acc = MicroAcc::new();
+            if acc.add_str(amt_s) {
+                buckets.insert(ym.to_owned(), acc);
+            }
         }
     }
-    Ok(out)
+    Ok(buckets
+        .into_iter()
+        .map(|(ym, acc)| (ym, acc.to_decimal()))
+        .collect())
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -292,8 +288,8 @@ pub fn net_worth_monthly(
     let last = *parsed.iter().max().unwrap();
     let end_of_last = end_of_month(last.0, last.1);
 
-    // Only `is_trackable = 1` accounts — matches `net_worth_balances`.
-    let mut stmt = conn.prepare(
+    // Only `is_trackable = 1` accounts, matching `net_worth_balances`.
+    let mut stmt = conn.prepare_cached(
         "SELECT t.date, p.account, p.amount
          FROM postings p
          JOIN transactions t ON p.transaction_id = t.id
@@ -304,24 +300,15 @@ pub fn net_worth_monthly(
          ORDER BY t.date",
     )?;
     let end_of_last_s = end_of_last.format("%Y-%m-%d").to_string();
-    let rows: Vec<(String, String, String)> = stmt
-        .query_map(params![end_of_last_s], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .filter_map(|r| r.ok())
-        .collect();
 
-    // Build a (year, month) → (assets_delta, liabilities_delta) map using a
-    // parsed tuple key — NEVER a raw string — so the fold compares months
-    // chronologically regardless of caller formatting quirks (e.g. "2026-4"
-    // vs "2026-04", both of which `parse_month` accepts).
-    let mut deltas: HashMap<(i32, u32), (Decimal, Decimal)> = HashMap::new();
-    for (date_s, account, amt_s) in rows {
-        let amt = match Decimal::from_str(&amt_s) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        // SQLite dates are always "YYYY-MM-DD"; parse the first 7 chars.
+    // Build a (year, month) -> (assets_delta, liabilities_delta) map using a
+    // parsed tuple key so the fold compares months chronologically.
+    let mut deltas: HashMap<(i32, u32), (MicroAcc, MicroAcc)> = HashMap::new();
+    let mut rows = stmt.query(params![end_of_last_s])?;
+    while let Some(r) = rows.next()? {
+        let Ok(date_s) = r.get_ref(0)?.as_str() else { continue };
+        let Ok(account) = r.get_ref(1)?.as_str() else { continue };
+        let Ok(amt_s) = r.get_ref(2)?.as_str() else { continue };
         if date_s.len() < 7 {
             continue;
         }
@@ -329,15 +316,15 @@ pub fn net_worth_monthly(
             Ok(k) => k,
             Err(_) => continue,
         };
-        let entry = deltas.entry(key).or_insert((Decimal::ZERO, Decimal::ZERO));
+        let entry = deltas.entry(key).or_default();
         if account.starts_with("assets:") {
-            entry.0 += amt;
+            entry.0.add_str(amt_s);
         } else if account.starts_with("liabilities:") {
-            entry.1 += amt;
+            entry.1.add_str(amt_s);
         }
     }
 
-    // For each requested month, sum deltas from all buckets ≤ that month
+    // For each requested month, sum deltas from all buckets <= that month
     // using tuple comparison (chronological, not byte-wise).
     let mut out = Vec::with_capacity(months.len());
     for (m_str, m_key) in months.iter().zip(parsed.iter()) {
@@ -345,8 +332,8 @@ pub fn net_worth_monthly(
         let mut liabilities_signed = Decimal::ZERO;
         for (bucket_key, (a, l)) in &deltas {
             if bucket_key <= m_key {
-                assets += *a;
-                liabilities_signed += *l;
+                assets += a.to_decimal();
+                liabilities_signed += l.to_decimal();
             }
         }
         // Liabilities are stored negative; report magnitude.

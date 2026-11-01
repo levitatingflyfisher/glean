@@ -12,7 +12,7 @@
 //! See `docs/superpowers/specs/2026-04-18-glean-envelope-budgeting.md`.
 
 use crate::{
-    db::queries,
+    db::{queries, rollup::PackedLedger},
     error::Result,
     models::config::{Envelope, GleanConfig},
 };
@@ -192,6 +192,78 @@ pub fn compute_envelope_status(
         out.push(EnvelopeStatus { goal, ..status });
     }
     Ok(out)
+}
+
+/// Columnar `PackedLedger` twin of `compute_envelope_status`.
+pub fn compute_envelope_status_from_ledger(
+    ledger: &PackedLedger,
+    config: &GleanConfig,
+    year: i32,
+    month: u32,
+) -> Vec<EnvelopeStatus> {
+    if config.envelopes.is_empty() {
+        return Vec::new();
+    }
+    let earliest = earliest_allocation_month(config);
+    let today = chrono::Local::now().date_naive();
+    let target = (year, month);
+    let walk_months: Vec<(i32, u32)> = match earliest {
+        Some(e) if e <= target => month_range_inclusive(e, target),
+        _ => vec![target],
+    };
+
+    let mut out = Vec::with_capacity(config.envelopes.len());
+    for env in &config.envelopes {
+        let spending = spending_for_envelope_monthly_ledger(ledger, &env.accounts, &walk_months);
+        let allocated = allocation_for(env, config, year, month);
+        let spent = spending
+            .get(&format_month_key(year, month))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let carryover = carryover_from_maps(env, config, target, earliest, &spending);
+        let available = allocated + carryover - spent;
+        let status = EnvelopeStatus {
+            name: env.name.clone(),
+            accounts: env.accounts.clone(),
+            allocated,
+            spent,
+            carryover,
+            available,
+            rollover: env.rollover,
+            goal: None,
+        };
+        let goal = compute_goal_status(env, &status, today);
+        out.push(EnvelopeStatus { goal, ..status });
+    }
+    out
+}
+
+fn spending_for_envelope_monthly_ledger(
+    ledger: &PackedLedger,
+    prefixes: &[String],
+    months: &[(i32, u32)],
+) -> HashMap<String, Decimal> {
+    if months.is_empty() || prefixes.is_empty() {
+        let mut empty = HashMap::with_capacity(months.len());
+        for (y, m) in months { empty.insert(format_month_key(*y, *m), Decimal::ZERO); }
+        return empty;
+    }
+    let (fy, fm) = months[0];
+    let (ly, lm) = *months.last().unwrap();
+    let date_from = chrono::NaiveDate::from_ymd_opt(fy, fm, 1)
+        .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+    let (nly, nlm) = if lm == 12 { (ly + 1, 1) } else { (ly, lm + 1) };
+    let date_to = chrono::NaiveDate::from_ymd_opt(nly, nlm, 1)
+        .and_then(|d| d.pred_opt())
+        .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(1970, 12, 31).unwrap());
+
+    let raw = ledger.sum_postings_by_prefix_monthly(prefixes, date_from, date_to);
+    let mut out = HashMap::with_capacity(months.len());
+    for (y, m) in months {
+        let key = format_month_key(*y, *m);
+        out.insert(key.clone(), raw.get(&key).copied().unwrap_or(Decimal::ZERO));
+    }
+    out
 }
 
 /// Fetch spending bucketed by month for an envelope's bound accounts, over
@@ -452,6 +524,23 @@ pub fn compute_goal_progress(
         }
     }
     Ok(out)
+}
+
+/// Columnar `PackedLedger` twin of `compute_goal_progress`.
+pub fn compute_goal_progress_from_ledger(
+    ledger: &PackedLedger,
+    config: &GleanConfig,
+    today: NaiveDate,
+) -> Vec<GoalProgress> {
+    use chrono::Datelike;
+    let statuses = compute_envelope_status_from_ledger(ledger, config, today.year(), today.month());
+    let mut out = Vec::with_capacity(statuses.len());
+    for (env, st) in config.envelopes.iter().zip(statuses.iter()) {
+        if let Some(gp) = build_goal_progress(env, st, today) {
+            out.push(gp);
+        }
+    }
+    out
 }
 
 /// Build a single `GoalProgress` entry from an envelope + its computed
