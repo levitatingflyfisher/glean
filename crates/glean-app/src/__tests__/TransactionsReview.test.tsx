@@ -20,6 +20,8 @@ vi.mock('../api', () => ({
   markReviewedMany:       vi.fn(),
   recategorize:           vi.fn(),
   recategorizeAndReview:  vi.fn(),
+  applyTransactionEdits:  vi.fn(),
+  getAmazonCategoryMap:   vi.fn(),
   bulkRecategorize:       vi.fn(),
   addTags:                vi.fn(),
   addTagsMany:            vi.fn(),
@@ -84,6 +86,11 @@ beforeEach(() => {
   mockApi.markReviewedMany.mockResolvedValue(0);
   mockApi.recategorize.mockResolvedValue(undefined);
   mockApi.recategorizeAndReview.mockResolvedValue(undefined);
+  mockApi.applyTransactionEdits.mockResolvedValue(1);
+  mockApi.getAmazonCategoryMap.mockResolvedValue({
+    'Baby Products': 'expenses:baby',
+    'Grocery': 'expenses:food:groceries',
+  });
   mockApi.bulkRecategorize.mockResolvedValue({ recategorized: 0, skipped_splits: 0 });
   mockApi.addTags.mockResolvedValue({ tags: [], partial: [] });
   mockApi.addTagsMany.mockResolvedValue(0);
@@ -382,16 +389,18 @@ describe('Transactions multi-select (moved from Review)', () => {
     expect(mockApi.addTags).not.toHaveBeenCalled();
   });
 
-  it('bulk add tag refuses `trip alps` before any write', async () => {
+  it('bulk add tag surfaces backend validation error for `trip alps`', async () => {
     mockApi.listTransactions.mockResolvedValue(pending('Alpha'));
+    mockApi.addTagsMany.mockRejectedValueOnce(
+      'Validation error: Tag must contain exactly one \':\' separator: "trip alps"',
+    );
     renderList();
     await screen.findByText('Alpha');
     fireEvent.click(boxes()[0]);
     fireEvent.click(screen.getByRole('button', { name: 'Add tag…' }));
     fireEvent.change(screen.getByLabelText('Tag for the selected transactions'), { target: { value: 'trip alps' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add tag' }));
-    expect((await screen.findByRole('alert')).textContent).toMatch(/key:value/);
-    expect(mockApi.addTagsMany).not.toHaveBeenCalled();
+    expect((await screen.findByRole('alert')).textContent).toMatch(/separator/);
   });
 
   it('bulk_apply_tag_clears_the_error', async () => {
@@ -641,15 +650,21 @@ describe('Transactions approve (moved from Review)', () => {
     alertSpy.mockRestore();
   });
 
-  it('recategorize with session tag applies the tag after the composed recategorize', async () => {
+  it('recategorize with session tag applies account, review, and tag in one atomic call', async () => {
     localStorage.setItem('glean.review.sessionTag', 'trip:sample-2026');
     mockApi.listTransactions.mockResolvedValue(pending('Alpha'));
     renderList();
     await screen.findByText('Alpha');
     await openPicker('Alpha');
     await pickFood();
-    await waitFor(() => expect(mockApi.recategorizeAndReview).toHaveBeenCalledWith('tx-1', 'expenses:uncategorized', 'expenses:food'));
-    await waitFor(() => expect(mockApi.addTags).toHaveBeenCalledWith('tx-1', ['trip:sample-2026']));
+    await waitFor(() => expect(mockApi.applyTransactionEdits).toHaveBeenCalledWith([{
+      tx_id: 'tx-1',
+      replace_account: ['expenses:uncategorized', 'expenses:food'],
+      set_reviewed: true,
+      add_tags: ['trip:sample-2026'],
+    }]));
+    expect(mockApi.recategorizeAndReview).not.toHaveBeenCalled();
+    expect(mockApi.addTags).not.toHaveBeenCalled();
   });
 
   it('recategorizing a checked row is not an approval: no session tag', async () => {
@@ -663,9 +678,12 @@ describe('Transactions approve (moved from Review)', () => {
     expect(mockApi.addTags).not.toHaveBeenCalled();
   });
 
-  it('an invalid session tag aborts before the first journal write', async () => {
+  it('an invalid session tag rejected by backend aborts atomically without partial writes', async () => {
     const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
     localStorage.setItem('glean.review.sessionTag', 'trip sample');
+    mockApi.applyTransactionEdits.mockRejectedValueOnce(
+      'Validation error: Tag must contain exactly one \':\' separator: "trip sample"',
+    );
     mockApi.listTransactions.mockResolvedValue(pending('Alpha'));
     renderList();
     await screen.findByText('Alpha');

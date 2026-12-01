@@ -587,12 +587,23 @@ default_monthly = \"600.00\"
 
     store.set_envelope_allocation(2026, 4, "Food", "650.00").unwrap();
 
-    let result = fs::read_to_string(dir.path().join("glean.toml")).unwrap();
-    assert!(result.contains(r#"[envelope_allocations."2026-04"]"#),
-            "section must be written:\n{result}");
-    assert!(result.contains(r#"Food = "650.00""#),
-            "amount must appear:\n{result}");
-    // In-memory config must reflect the upsert too.
+    // Monthly allocations now persist to dedicated `budget.toml` (`GL-04`),
+    // keeping static `glean.toml` untouched.
+    let budget_result = fs::read_to_string(dir.path().join("budget.toml")).unwrap();
+    assert!(
+        budget_result.contains(r#"[allocations."2026-04"]"#),
+        "budget.toml section must be written:\n{budget_result}"
+    );
+    assert!(
+        budget_result.contains(r#"Food = "650.00""#),
+        "amount must appear in budget.toml:\n{budget_result}"
+    );
+    let config_result = fs::read_to_string(dir.path().join("glean.toml")).unwrap();
+    assert!(
+        !config_result.contains("2026-04"),
+        "glean.toml must not accumulate monthly allocation history:\n{config_result}"
+    );
+    // In-memory config view must reflect the upsert too.
     let april = store
         .get_config()
         .envelope_allocations
@@ -1475,19 +1486,19 @@ fn a_store_3b_a_valid_patch_still_writes() {
 
     store
         .update_config(&ConfigPatch {
-            tithing_rate:    Some(0.15),
+            tithing_rate:    Some(dec!(0.15)),
             import_accounts: Some(accounts),
             ..Default::default()
         })
         .expect("a config the load path accepts must be written");
 
-    assert_eq!(store.get_config().tithing.rate, 0.15);
+    assert_eq!(store.get_config().tithing.rate, dec!(0.15));
     assert_eq!(
         store.get_config().import.accounts.get("chase-checking").map(String::as_str),
         Some("assets"),
     );
     let on_disk = fs::read_to_string(dir.path().join("glean.toml")).unwrap();
-    assert!(on_disk.contains("rate = 0.15"), "got:\n{on_disk}");
+    assert!(on_disk.contains(r#"rate = "0.15""#), "got:\n{on_disk}");
     assert!(on_disk.contains("assets"), "got:\n{on_disk}");
     GleanStore::from_dir(dir.path()).expect("what update_config writes, from_dir must open");
 }

@@ -36,7 +36,7 @@ Examples:
         dir: Option<PathBuf>,
         /// Turn tithing on at this share of income, 0 to 1 (e.g. 0.10 for 10%)
         #[arg(long, value_name = "RATE")]
-        tithing: Option<f64>,
+        tithing: Option<rust_decimal::Decimal>,
     },
     /// Show Five Numbers and tithing status
     #[command(long_about = "\

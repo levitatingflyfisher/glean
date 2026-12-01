@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   SpendingPace,
-  DashboardData, FiveNumbers, Transaction, TithingStatus, AccountRow, SavingsRate,
+  DashboardData, FiveNumbers, Transaction, TransactionEdit, TithingStatus, AccountRow, SavingsRate,
   ImportPreviewDto, ImportResultDto, ImportBatch, UndoResult, UndoInfo, UndoStatus, Period,
   GleanConfig, ConfigPatch, CategorizationRule, TransferPair, VoidedTx, DuplicatePair, ConflictFile,
   FolderImportSummary, FolderImportResult,
@@ -136,6 +136,15 @@ export const markReviewedMany = (items: { tx_id: string; tags: string[] }[]) =>
 export const recategorizeWithTags = (
   txId: string, oldAccount: string, newAccount: string, tags: string[],
 ) => invoke<void>('recategorize_with_tags', { txId, oldAccount, newAccount, tags });
+
+/** Apply one or more composable transaction edits atomically in a single
+ *  journal rewrite and single `.glean/undo/` entry (`GL-06`). */
+export const applyTransactionEdits = (edits: TransactionEdit[], description?: string) =>
+  invoke<number>('apply_transaction_edits', { edits, description: description ?? null });
+
+/** Effective Amazon category -> hledger account map from glean-core (`GL-07`). */
+export const getAmazonCategoryMap = () =>
+  invoke<Record<string, string>>('get_amazon_category_map');
 
 export interface RecatSummary { recategorized: number; skipped_splits: number; }
 export const bulkRecategorize = (txIds: string[], newAccount: string) =>

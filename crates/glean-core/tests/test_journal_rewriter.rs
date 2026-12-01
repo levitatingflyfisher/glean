@@ -138,15 +138,16 @@ fn set_flag_already_pending_is_idempotent() {
 }
 
 #[test]
-fn set_flag_returns_err_when_header_has_no_flag() {
-    // Header with no status token after the date — must be an error, not a guess
+fn set_flag_inserts_flag_after_date_when_header_has_no_flag() {
+    // Flagless hledger header (`GL-06`): inserts ` *` right after the date token.
     let journal = "\
 2026-03-05 Grocermart Wholesale
     ; glean-id: 10000000-0000-4000-8000-000000000001
     expenses:uncategorized                       $125.50
     liabilities:credit:chase-sapphire            -$125.50
 ";
-    assert!(set_transaction_flag(journal, uuid1(), true, "2026/01.journal").is_err());
+    let result = set_transaction_flag(journal, uuid1(), true, "2026/01.journal").unwrap();
+    assert!(result.starts_with("2026-03-05 * Grocermart Wholesale\n"), "got:\n{result}");
 }
 
 // ── replace_posting_account ───────────────────────────────────────────────
@@ -530,20 +531,13 @@ const BANG_IN_PAYEE: &str = "\
 /// reported success. Report id `A:A-JR-3`.
 #[test]
 fn a_jr_3_flag_flip_is_anchored_to_the_token_after_the_date() {
-    let err = set_transaction_flag(BANG_IN_PAYEE, uuid1(), true, "2026/01.journal").unwrap_err();
-    match err {
-        GleanError::ParseError { file, line, message } => {
-            assert!(
-                message.contains("neither"),
-                "a flagless header is the neither-flag case whatever its payee says; got {message}"
-            );
-            // The error used to name the literal string "journal" and a 0-based
-            // line number, so it pointed at nothing the user could open.
-            assert_eq!(file, "2026/01.journal", "the error names the real path");
-            assert_eq!(line, 1, "the header is line 1, counted the way the parser counts");
-        }
-        other => panic!("want ParseError, got {other:?}"),
-    }
+    // Flagless header with ` ! ` inside the payee (`GL-06`): inserts ` *` after
+    // the date token and preserves `Hey ! You Cafe` verbatim.
+    let result = set_transaction_flag(BANG_IN_PAYEE, uuid1(), true, "2026/01.journal").unwrap();
+    assert!(
+        result.starts_with("2026-01-05 * Hey ! You Cafe\n"),
+        "flag must be anchored right after date without touching payee; got:\n{result}"
+    );
 }
 
 /// The same payee, this time on a header that really is pending: only the flag

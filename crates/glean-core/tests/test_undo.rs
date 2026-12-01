@@ -249,7 +249,7 @@ fn every_mutator() -> Vec<(&'static str, Op, Op)> {
         ("link_reimbursement", none(), Box::new(|s, _| s.link_reimbursement(id(PAYROLL), id(GROCERY)).unwrap())),
         ("declare_account", none(), Box::new(|s, _| s.declare_account("expenses:pets").unwrap())),
         ("update_config", none(), Box::new(|s, _| {
-            s.update_config(&ConfigPatch { tithing_rate: Some(0.12), ..Default::default() }).unwrap()
+            s.update_config(&ConfigPatch { tithing_rate: Some(dec!(0.12)), ..Default::default() }).unwrap()
         })),
         ("add_categorization_rule", none(), Box::new(|s, _| {
             s.add_categorization_rule("CORNER GROCERY", "expenses:food:groceries", None).unwrap()
@@ -465,17 +465,17 @@ fn redo_all_reproduces_the_final_state_when_the_run_ends_on_a_mutation() {
     let start = f.snapshot();
     store.mark_reviewed(id(GROCERY)).unwrap();
     store.add_tags_many(&[id(TITHE)], &["trip:sample-2026".into()]).unwrap();
-    store.update_config(&ConfigPatch { tithing_rate: Some(0.2), ..Default::default() }).unwrap();
+    store.update_config(&ConfigPatch { tithing_rate: Some(dec!(0.2)), ..Default::default() }).unwrap();
     store.void_transaction(id(PAYROLL), "dup", true).unwrap();
     let end = f.snapshot();
     let mut n = 0;
     while store.undo(None).is_ok() { n += 1; }
     assert_eq!(n, 4);
     assert_same(&start, &f.snapshot(), "undo-all");
-    assert!((store.get_config().tithing.rate - 0.10).abs() < 1e-9, "config re-read after undo");
+    assert_eq!(store.get_config().tithing.rate, dec!(0.10), "config re-read after undo");
     while store.redo(None).is_ok() {}
     assert_same(&end, &f.snapshot(), "redo-all");
-    assert!((store.get_config().tithing.rate - 0.2).abs() < 1e-9);
+    assert_eq!(store.get_config().tithing.rate, dec!(0.2));
 }
 
 #[test]

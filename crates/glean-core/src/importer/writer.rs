@@ -3,7 +3,6 @@ use crate::{
     models::{config::ImportConfig, transaction::Transaction},
 };
 use chrono::NaiveDate;
-use rust_decimal::Decimal;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -136,15 +135,7 @@ pub(crate) fn copy_statement(src: &Path, dest: &Path) -> Result<()> {
 /// would otherwise be read back as the transaction's comment and its tag.
 /// The cache stores the payee through this too, so the running store and
 /// the file never disagree.
-pub(crate) fn journal_payee(s: &str) -> String {
-    sanitize_journal_text(s).replace(';', ",")
-}
-
-pub(crate) fn sanitize_journal_text(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
+pub(crate) use crate::validation::{format_amount, journal_payee, sanitize_journal_text};
 
 fn format_transaction(tx: &Transaction, batch_id: Option<&str>) -> String {
     let flag = if tx.reviewed { "*" } else { "!" };
@@ -207,34 +198,3 @@ fn format_transaction(tx: &Transaction, batch_id: Option<&str>) -> String {
     out
 }
 
-/// Format a `Decimal` as an hledger-style dollar amount:
-/// negative → `-$X.YZ`, non-negative → `$X.YZ`, always rounded to 2dp.
-///
-/// Shared across the importer, recurrence materialization, and the rewriter
-/// so every Glean-authored journal line renders identically.
-///
-/// Report `B:B-21`: the sign test was `amount < Decimal::ZERO`, which is false
-/// for a negative zero (`-Decimal::ZERO`, what a negating parser makes of a
-/// $0.00 row), so the non-negative branch ran — and `Display` printed the sign
-/// flag anyway, emitting `$-0.00`, the one form this comment promises never to
-/// produce. `is_sign_negative()` catches the sign; `!is_zero()` keeps a zero
-/// out of the `-$…` branch; `abs()` clears the flag `Display` would otherwise
-/// print. `money`/`rust_decimal` semantics are untouched — the normalisation
-/// is at this call site only.
-///
-/// The sign is read from the **rounded** value, not the value as given. Asking
-/// the unrounded amount is a second way into `-$0.00`: a sub-cent debit (an FX
-/// fee, an interest accrual, the remainder of a split) is negative and
-/// non-zero, so it entered the `-$…` branch and the rounding inside it then
-/// flattened the magnitude to zero. Rounding is symmetric about zero, so this
-/// moves nothing else: `-(x.round_dp(2))` and `(-x).round_dp(2)` agree at
-/// midpoints as well, pinned by
-/// `b_21_rounding_of_ordinary_negatives_is_unchanged_by_the_sign_fix`.
-pub(crate) fn format_amount(amount: Decimal) -> String {
-    let rounded = amount.round_dp(2);
-    if rounded.is_sign_negative() && !rounded.is_zero() {
-        format!("-${}", -rounded)
-    } else {
-        format!("${}", rounded.abs())
-    }
-}

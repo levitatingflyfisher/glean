@@ -17,6 +17,7 @@ fn tx(payee: &str, account: &str) -> Transaction {
         import_source: None,
         import_file: None,
         import_line: None,
+        import_batch: None,
         auto_categorized: false,
         notes: None,
         journal_file: String::new(),
@@ -26,6 +27,7 @@ fn tx(payee: &str, account: &str) -> Transaction {
             amount: dec!(50.00),
             currency: "USD".to_string(),
             tags: vec![],
+            balance_assertion: None,
         }],
     }
 }
@@ -110,6 +112,7 @@ fn every_posting_row_carries_the_transactions_flag() {
         amount: dec!(-50.00),
         currency: "USD".to_string(),
         tags: vec![],
+        balance_assertion: None,
     });
     let csv = transactions_to_csv(&[t]);
     let rows: Vec<&str> = csv.lines().skip(1).collect();
@@ -129,6 +132,7 @@ fn legs(payee: &str, legs: &[(&str, &str)]) -> Transaction {
     let mut t = tx(payee, "expenses:food");
     t.postings = legs.iter().map(|(a, amt)| glean_core::models::transaction::Posting {
         account: a.to_string(), amount: amt.parse().unwrap(), currency: "USD".into(), tags: vec![],
+        balance_assertion: None,
     }).collect();
     t
 }

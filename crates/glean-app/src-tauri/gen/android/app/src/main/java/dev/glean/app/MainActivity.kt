@@ -7,21 +7,20 @@ import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import android.webkit.WebView
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 
 class MainActivity : TauriActivity() {
+
+    private val queuedShares = ConcurrentLinkedQueue<String>()
+    private var boundWebView: WebView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         intent?.let { handleShareIntent(it) }
-        // Tauri's template is edge-to-edge and, at targetSdk 35+,
-        // adjustResize no longer shrinks the WebView when the soft keyboard
-        // opens (tauri#10631) — transaction-entry forms would be typed into
-        // blind. Pad the content view by the system-bar and IME insets so the
-        // WebView is never under the status/nav bars and resizes for the
-        // keyboard.
         val content = findViewById<android.view.View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(content) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -29,6 +28,12 @@ class MainActivity : TauriActivity() {
             v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
             insets
         }
+    }
+
+    override fun onWebViewCreate(webView: WebView) {
+        super.onWebViewCreate(webView)
+        boundWebView = webView
+        flushQueuedShares()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -46,7 +51,22 @@ class MainActivity : TauriActivity() {
         }
         uri ?: return
         val localPath = copyToCache(uri) ?: return
-        File(cacheDir, "pending_share.txt").writeText(localPath)
+        queuedShares.add(localPath)
+        flushQueuedShares()
+    }
+
+    private fun flushQueuedShares() {
+        val webView = boundWebView ?: return
+        while (true) {
+            val sharedName = queuedShares.poll() ?: break
+            val escaped = org.json.JSONObject.quote(sharedName)
+            webView.post {
+                webView.evaluateJavascript(
+                    "window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke('submit_shared_file', { sharedName: $escaped }).then(() => window.dispatchEvent(new CustomEvent('glean:shared-file')));",
+                    null
+                )
+            }
+        }
     }
 
     private fun copyToCache(uri: Uri): String? = runCatching {
@@ -66,7 +86,7 @@ class MainActivity : TauriActivity() {
         contentResolver.openInputStream(uri)!!.use { input ->
             FileOutputStream(dest).use { output -> input.copyTo(output) }
         }
-        dest.absolutePath
+        dest.name
     }.getOrElse { e ->
         e.printStackTrace()
         null

@@ -1,26 +1,15 @@
 use crate::{
-    db::queries::get_journal_file,
     error::{GleanError, Result},
-    journal_rewriter::set_transaction_comment,
+    journal_rewriter::set_transaction_comment_with_key,
+    parser::journal::derived_id_key,
+    store::GleanStore,
 };
-use crate::store::GleanStore;
-use rusqlite::params;
+use std::path::Path;
 use uuid::Uuid;
 
 /// Link a child transaction as a reimbursement of a parent expense:
 /// 1. Rewrite the child's journal file with `; glean-reimbursement-of: <parent-uuid>`.
-/// 2. Update the SQLite cache.
-///
-/// The parent's journal file is NOT modified — the link is one-way (child → parent).
-///
-/// Report `C:C-10`: only the child id used to be resolved, so any uuid at all
-/// was accepted as the parent and written straight into the journal. A
-/// non-existent parent became a dangling reference in the file VISION.md calls
-/// the single source of truth, surviving every reload, and
-/// `reimbursements_for(<ghost>)` duly returned the child. Self-reimbursement was
-/// accepted too. There is no unlink — `set_transaction_comment` replaces the tag
-/// silently — so a mistake could only be corrected by hand-editing the journal.
-/// Both are refused now, before the write.
+/// 2. Rebuild the in-memory `LedgerIndex` from disk so file and index never diverge.
 pub fn link_reimbursement(
     store: &mut GleanStore,
     child_id: Uuid,
@@ -33,26 +22,15 @@ pub fn link_reimbursement(
     }
 
     let parent_str = parent_id.to_string();
-    let journal = get_journal_file(store.conn(), child_id)?;
-    // Resolve the parent as well; its journal file is not needed, only the proof
-    // that the transaction the tag will point at actually exists.
-    get_journal_file(store.conn(), parent_id)?;
+    let journal = store.index().get_journal_file(child_id)?;
+    let _ = store.index().get_journal_file(parent_id)?;
+    let id_key = derived_id_key(Path::new(&journal), store.journal_dir_path());
+    let jf = journal.clone();
 
-    // WP-31: the write goes through the store's primitive — the data
-    // directory's lock is held for the read-transform-write, and the staleness
-    // fingerprint is refreshed with what we wrote. The write itself is still
-    // atomic (tmp + fsync + rename): if the process dies between it and the
-    // SQLite update, the tag is durable on disk and the next cache rebuild
-    // picks it up from the journal.
     let tag = parent_str.clone();
-    store.rewrite_journal(std::path::Path::new(&journal), move |text| {
-        set_transaction_comment(text, child_id, "glean-reimbursement-of", &tag)
+    store.rewrite_journal(Path::new(&journal), move |text| {
+        set_transaction_comment_with_key(text, child_id, "glean-reimbursement-of", &tag, &jf, &id_key)
     })?;
 
-    store.conn().execute(
-        "UPDATE transactions SET reimburses = ?1 WHERE id = ?2",
-        params![parent_str, child_id.to_string()],
-    )?;
-
-    Ok(())
+    store.rebuild_cache()
 }

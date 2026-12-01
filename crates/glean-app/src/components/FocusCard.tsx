@@ -2,7 +2,7 @@ import { useState } from 'react';
 import AccountPicker from './AccountPicker';
 import { SavedTags, AddTagButton } from './SavedTags';
 import { AmazonLookupButton, AmazonResults, TAG_OPTIONS_ID } from './ReviewParts';
-import { householdDisplay, primaryPosting, transferView } from '../helpers';
+import { householdDisplay, householdTransfer, primaryPosting } from '../helpers';
 import { categoryName } from '../categoryName';
 import { isAmazonPayee } from '../amazon_categories';
 import type { AmazonOrder, Transaction } from '../types';
@@ -43,7 +43,7 @@ export default function FocusCard({
 }) {
   const [picking, setPicking] = useState(false);
   const primary = primaryPosting(tx);
-  const xfer = transferView(tx);
+  const xfer = householdTransfer(tx.household);
   const money = householdDisplay(tx.household);
   const tags = Array.from(new Set(tx.postings.flatMap(p => p.tags)));
   const tag = sessionTag.trim();

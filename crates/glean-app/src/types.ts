@@ -8,6 +8,16 @@ export interface Posting {
   tags:     string[];
 }
 
+/** Composable unit-of-work transaction edit (`GL-06`). */
+export interface TransactionEdit {
+  tx_id:            string;
+  replace_account?: [string, string];
+  set_reviewed?:    boolean;
+  add_tags?:        string[];
+  remove_tags?:     string[];
+  set_notes?:       string | null;
+}
+
 export interface Transaction {
   id:               string;
   date:             string;  // "YYYY-MM-DD"

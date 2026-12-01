@@ -144,7 +144,7 @@ fn c_10_link_reimbursement_rejects_a_parent_that_does_not_exist() {
     match &err {
         GleanError::NotFound(msg) => assert_eq!(
             msg,
-            "Transaction 00000000-0000-4000-8000-000000000000 not found in SQLite cache"
+            "Transaction 00000000-0000-4000-8000-000000000000 not found"
         ),
         other => panic!("expected NotFound, got {other:?}"),
     }

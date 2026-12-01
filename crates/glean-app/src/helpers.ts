@@ -39,37 +39,35 @@ export function primaryPosting(tx: Transaction): Posting | undefined {
   ) ?? tx.postings[0];
 }
 
-export interface TransferView {
+/** Projection of a Rust-computed `tx.household` transfer (`GL-07`).
+ *  Never re-classifies transfers from posting arrays in TypeScript. */
+export interface HouseholdTransferView {
   from:     string;
   to:       string;
-  amount:   string;   // Decimal-as-string magnitude (the destination leg)
-  internal: boolean;  // from === to (net-zero self-transfer, e.g. a reinvestment)
+  amount:   string;
+  internal: boolean;
 }
 
-/** When `tx` is a transfer — ≥2 postings, none on expenses:/income: (the same
- *  rule glean-core's transfer detector uses for candidates) — return a
- *  from→to summary. `from` is the most-negative (source) leg, `to` the
- *  most-positive (destination) leg, `amount` the destination magnitude.
- *  Returns null for anything with a category leg or fewer than 2 postings, so
- *  callers render non-transfers unchanged. */
-export function transferView(tx: Transaction): TransferView | null {
-  const posts = tx.postings;
-  if (posts.length < 2) return null;
-  const isCategory = (a: string) => a.startsWith('expenses:') || a.startsWith('income:');
-  if (posts.some(p => isCategory(p.account))) return null;
-
-  let src = posts[0];
-  let dst = posts[0];
-  for (const p of posts) {
-    if (asNum(p.amount) < asNum(src.amount)) src = p;
-    if (asNum(p.amount) > asNum(dst.amount)) dst = p;
+export function householdTransfer(h: Household | undefined): HouseholdTransferView | null {
+  if (!h) return null;
+  if (h.flow === 'transfer' && h.from && h.to) {
+    return {
+      from:     h.from,
+      to:       h.to,
+      amount:   h.moved,
+      internal: h.from === h.to,
+    };
   }
-  return {
-    from:     src.account,
-    to:       dst.account,
-    amount:   dst.amount,
-    internal: src.account === dst.account,
-  };
+  if (h.flow === 'internal' && (h.from || h.to)) {
+    const acct = h.from ?? h.to ?? '';
+    return {
+      from:     acct,
+      to:       acct,
+      amount:   h.moved,
+      internal: true,
+    };
+  }
+  return null;
 }
 
 /** For a 2-posting transaction whose single category leg is still
@@ -150,57 +148,6 @@ export function todayLocalYMD(): string {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
-}
-
-/** Rust `{:?}` on a &str, near enough: quoted, backslash- and quote-escaped.
- *  Exact for the printable-ASCII tags glean accepts; a tag carrying a control
- *  character or an astral codepoint would render as `\uXXXX` here where Rust
- *  writes `\u{XXXX}` — cosmetic, and such a tag is rejected either way. */
-function debugQuote(s: string): string {
-  return JSON.stringify(s);
-}
-
-/** Validate a `key:value` posting tag the way glean-core does, returning the
- *  error message the backend would have produced — or null if the tag is fine.
- *  The message quotes the *trimmed* tag, which is what the backend quotes too:
- *  every store path trims before it calls `validate_tag`.
- *
- *  A mirror of `validate_tag` in `glean-core/src/store.rs`, **check order
- *  included**: empty → exactly one ':' → non-empty key and value → no interior
- *  whitespace → no ';' or ','. The order is load-bearing: `trip, sample` has no
- *  colon, so the core calls it a missing separator, not a bad delimiter.
- *
- *  Why a client-side copy: `recategorize_and_tag` used to validate every tag
- *  before it touched the journal. The Review screen now writes the account and
- *  the review flag first and appends tags second (report A:A-JR-3), so a bad
- *  tag would otherwise be caught only *after* a row had already been written.
- *  Validating here restores "reject before any write". The backend still
- *  validates — this is a pre-flight, not a replacement. */
-export function tagValidationError(tag: string): string | null {
-  const trimmed = tag.trim();
-  if (trimmed.length === 0) return 'Validation error: Tag cannot be empty';
-
-  const colonCount = (trimmed.match(/:/g) ?? []).length;
-  if (colonCount !== 1) {
-    return `Validation error: Tag must contain exactly one ':' separator: ${debugQuote(trimmed)}`;
-  }
-
-  const sep = trimmed.indexOf(':');
-  const key = trimmed.slice(0, sep);
-  const value = trimmed.slice(sep + 1);
-  if (key.length === 0 || value.length === 0) {
-    return `Validation error: Tag key and value must both be non-empty: ${debugQuote(trimmed)}`;
-  }
-
-  if (/\s/.test(key) || /\s/.test(value)) {
-    return `Validation error: Tag must not contain whitespace in key or value: ${debugQuote(trimmed)}`;
-  }
-
-  if (trimmed.includes(';') || trimmed.includes(',')) {
-    return `Validation error: Tag must not contain ';' or ',' (hledger delimiters): ${debugQuote(trimmed)}`;
-  }
-
-  return null;
 }
 
 /** Merge two tag arrays, preserving order of first occurrence and dropping

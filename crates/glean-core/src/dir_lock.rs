@@ -59,14 +59,38 @@
 use crate::error::{GleanError, Result};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
-/// Whether a filesystem that cannot `flock` at all may fall back to the
-/// in-process mutex. Only Android: its shared storage (FUSE) has no `flock`,
-/// and only one glean process runs on a phone. Desktop filesystems without
-/// `flock` keep failing loudly, as before.
+/// Process-wide policy for whether an unsupported OS advisory lock (`ENOSYS` /
+/// `EOPNOTSUPP`, such as Android FUSE storage) may fall back to an in-process
+/// mutex (`GL-08`).
+///
+/// Defaults to `false` (strict advisory locking). Platform host adapters (such
+/// as Android in `glean-app/src-tauri/src/mobile.rs`) opt in explicitly via
+/// [`set_allow_local_fallback`] instead of hardcoding `cfg!(target_os)` inside
+/// `glean-core`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockPolicy {
+    /// Require kernel advisory lock (`flock`/`LockFileEx`); fail on `ENOSYS`.
+    AdvisoryOnly,
+    /// Allow falling back to an in-process mutex when the filesystem reports
+    /// `Unsupported` for advisory locks.
+    AdvisoryOrInProcess,
+}
+
+static ALLOW_LOCAL_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+/// Configure the default [`LockPolicy`] for [`DirLock::open`].
+pub fn set_default_lock_policy(policy: LockPolicy) {
+    ALLOW_LOCAL_FALLBACK.store(
+        matches!(policy, LockPolicy::AdvisoryOrInProcess),
+        Ordering::Release,
+    );
+}
+
 pub(crate) fn fallback_when_unsupported() -> bool {
-    cfg!(target_os = "android")
+    ALLOW_LOCAL_FALLBACK.load(Ordering::Acquire)
 }
 
 /// The fallback lock: one per process, shared by every directory. Coarser
@@ -135,13 +159,23 @@ impl DirLock {
         })
     }
 
-    /// Like [`DirLock::open`], with the unsupported-`flock` policy given
-    /// explicitly — so desktop tests can exercise the Android branch.
+    /// Open with an explicit [`LockPolicy`].
+    pub fn open_with_policy(journal_dir: &Path, policy: LockPolicy) -> Result<Self> {
+        let mut lock = Self::open(journal_dir)?;
+        lock.fallback = matches!(policy, LockPolicy::AdvisoryOrInProcess);
+        Ok(lock)
+    }
+
     #[cfg(test)]
     fn open_with_fallback(journal_dir: &Path, fallback: bool) -> Result<Self> {
-        let mut lock = Self::open(journal_dir)?;
-        lock.fallback = fallback;
-        Ok(lock)
+        Self::open_with_policy(
+            journal_dir,
+            if fallback {
+                LockPolicy::AdvisoryOrInProcess
+            } else {
+                LockPolicy::AdvisoryOnly
+            },
+        )
     }
 
     /// Take the lock, **blocking** until whoever holds it is done.

@@ -279,10 +279,6 @@ fn undo_batch_finds_a_refiled_batchs_rows_in_every_month() {
     );
     let jan = [row("2025-01-03", "JAN ROW", 1), row("2025-02-04", "FEB ROW", 2), row("2025-03-05", "MAR ROW", 3)].join("\n");
     fs::write(d.join("2025/01-january.journal"), &jan).unwrap();
-    fs::write(
-        d.join(".glean/import_batches.jsonl"),
-        format!("{{\"batch_id\":\"{batch}\",\"committed_at\":\"2026-01-01T00:00:00Z\",\"institution\":\"chase-checking\",\"tx_count\":3,\"source_file\":\"x.csv\",\"journal_files\":[\"2025/01-january.journal\"]}}\n"),
-    ).unwrap();
 
     let mut store = GleanStore::from_dir(&d).unwrap();
     assert_eq!(store.refile().unwrap().total, 2);

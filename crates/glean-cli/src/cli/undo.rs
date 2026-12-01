@@ -81,24 +81,57 @@ fn list_inner(journal_dir: &Path, limit: usize, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Unified JSON schema returned by `glean undo --batch <id> --json` whether
+/// the batch sat at the undo head or deeper in history (`GL-09`).
+#[derive(Debug, serde::Serialize)]
+struct UndoBatchJson {
+    batch_id: String,
+    mode: &'static str,
+    tx_removed: usize,
+    deposits_restored: usize,
+    journal_files_touched: Vec<String>,
+    undo_entry: Option<UndoInfo>,
+}
+
 fn undo_batch(journal_dir: &Path, id: &str, json: bool) -> Result<()> {
     let mut store = open(journal_dir)?;
     let entry = find_batch(&store, id)?;
-    // The latest change is that import: undo it like anything else, so
-    // `glean redo` can bring it back exactly.
+    // When the batch is at the undo head, undo it directly so `glean redo`
+    // restores it cleanly, while emitting the same unified JSON schema.
     if let Some(head) = store.undo_status()?.undo {
         if head.import_batch.as_deref() == Some(entry.batch_id.as_str()) {
             let info = store.undo(Some(&head.id))?;
-            return report(&info, "Undid", "glean redo", json);
+            if json {
+                let payload = UndoBatchJson {
+                    batch_id: entry.batch_id.clone(),
+                    mode: "undo_head",
+                    tx_removed: entry.tx_count,
+                    deposits_restored: 0,
+                    journal_files_touched: entry.journal_files.clone(),
+                    undo_entry: Some(info),
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                return Ok(());
+            }
+            return report(&info, "Undid", "glean redo", false);
         }
     }
-    // Newer changes sit on top of it: take just this batch's transactions out,
-    // as a new change of its own.
+    // Newer changes sit on top of it: remove this batch's transactions as a
+    // forward undoable change.
     let result = store
-        .undo_import_batch(&entry.batch_id)
+        .remove_import_batch(&entry.batch_id)
         .context("Failed to remove the import")?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        let undo_entry = store.undo_status()?.undo;
+        let payload = UndoBatchJson {
+            batch_id: result.batch_id.clone(),
+            mode: "remove_batch",
+            tx_removed: result.tx_removed,
+            deposits_restored: result.deposits_restored,
+            journal_files_touched: result.journal_files_touched.clone(),
+            undo_entry,
+        };
+        println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
     println!(

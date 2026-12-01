@@ -170,7 +170,7 @@ fn reconcile_that_agrees_writes_the_desktops_marker_and_undo_takes_it_back() {
     assert!(out.contains("Undo: glean undo"), "{out}");
     let marker = std::fs::read_to_string(dir.join("2026/03-march.journal")).unwrap();
     assert!(marker.contains("2026-03-31 * Reconciliation"), "{marker}");
-    assert!(marker.contains("; reconciled-balance:2875.00"), "{marker}");  // made-up amount
+    assert!(marker.contains("$0.00 = $2875.00"), "{marker}");  // made-up amount
 
     let o = run(&dir, &["undo"]);
     assert!(o.status.success(), "{}", stderr(&o));
@@ -186,7 +186,7 @@ fn reconcile_a_card_takes_what_you_owe_and_writes_the_raw_sign() {
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
     assert!(stdout(&o).contains("owe 45.00"), "{}", stdout(&o));
     let marker = std::fs::read_to_string(dir.join("2026/03-march.journal")).unwrap();
-    assert!(marker.contains("; reconciled-balance:-45\n"), "the marker is the desktop's, raw sign:\n{marker}");
+    assert!(marker.contains("$0.00 = -$45\n"), "the marker is native hledger balance assertion with raw sign:\n{marker}");
 }
 
 #[test]

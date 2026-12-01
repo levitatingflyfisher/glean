@@ -2,14 +2,12 @@
 //! Spec: docs/superpowers/specs/2026-09-07-void-and-rules-design.md.
 
 use crate::{
-    db::queries::get_journal_file,
     error::{GleanError, Result},
-    journal_rewriter::{add_void_marker, find_voided, unvoid_transaction, void_transaction},
-    parser::journal::parse_journal_str,
+    journal_rewriter::{add_void_marker, find_voided, unvoid_transaction, void_transaction_with_key},
+    parser::journal::{derived_id_key, parse_journal_str},
     store::{collect_journal_files, GleanStore, JournalEdit},
 };
 use chrono::NaiveDate;
-use rusqlite::params;
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -50,17 +48,15 @@ fn today() -> NaiveDate { chrono::Local::now().date_naive() }
 
 impl GleanStore {
     fn is_reviewed(&self, id: Uuid) -> Result<bool> {
-        let r: i64 = self.conn().query_row(
-            "SELECT reviewed FROM transactions WHERE id = ?1",
-            params![id.to_string()],
-            |row| row.get(0),
-        )?;
-        Ok(r != 0)
+        self.index()
+            .get_transaction(id)
+            .map(|t| t.reviewed)
+            .ok_or_else(|| GleanError::NotFound(format!("Transaction {} not found", id)))
     }
 
     /// Which journal holds `id`, refusing a reviewed transaction unless `force`.
     fn void_target(&self, id: Uuid, force: bool) -> Result<String> {
-        let journal = get_journal_file(self.conn(), id)?;
+        let journal = self.index().get_journal_file(id)?;
         if !force && self.is_reviewed(id)? {
             return Err(GleanError::ValidationError(format!(
                 "transaction {id} is reviewed; pass --force to void it anyway"
@@ -73,17 +69,16 @@ impl GleanStore {
         let tx = self.tx_label(id);
         self.recorded(|s| {
             let journal = s.void_target(id, force)?;
+            let id_key = derived_id_key(Path::new(&journal), s.journal_dir_path());
             let (reason, jf, date) = (reason.to_string(), journal.clone(), today());
             s.rewrite_journal(Path::new(&journal), move |text| {
-                void_transaction(text, id, date, &reason, &jf)
+                void_transaction_with_key(text, id, date, &reason, &jf, &id_key)
             })?;
             s.rebuild_cache()
         }, move |_| format!("Voided {tx}"))
     }
 
-    /// One rewrite per file: every transform runs before any write; writes then
-    /// land per file (see `rewrite_journals_locked`). Reviewed ids are skipped
-    /// and reported, not refused — a bulk call is a preview the user already read.
+    /// One rewrite per file: every transform runs before any write.
     pub fn void_many(&mut self, ids: &[Uuid], reason: &str, force: bool) -> Result<VoidSummary> {
         self.recorded(|s| {
             let mut seen = std::collections::HashSet::new();
@@ -91,14 +86,15 @@ impl GleanStore {
             let mut edits: Vec<JournalEdit> = Vec::new();
             let date = today();
             for &id in ids.iter().filter(|id| seen.insert(**id)) {
-                let journal = get_journal_file(s.conn(), id)?;
+                let journal = s.index().get_journal_file(id)?;
                 if !force && s.is_reviewed(id)? {
                     summary.skipped_reviewed.push(id);
                     continue;
                 }
+                let id_key = derived_id_key(Path::new(&journal), s.journal_dir_path());
                 let (reason, jf) = (reason.to_string(), journal.clone());
                 edits.push(JournalEdit::new(&journal).then(move |text| {
-                    void_transaction(text, id, date, &reason, &jf)
+                    void_transaction_with_key(text, id, date, &reason, &jf, &id_key)
                 }));
                 summary.voided += 1;
             }
@@ -141,7 +137,7 @@ impl GleanStore {
                 let path = match s.voided_location(id) {
                     Ok(p) => p,
                     // A live id is not "not found": say what is actually wrong.
-                    Err(GleanError::NotFound(_)) if get_journal_file(s.conn(), id).is_ok() => {
+                    Err(GleanError::NotFound(_)) if s.index().get_journal_file(id).is_ok() => {
                         return Err(GleanError::ValidationError(format!("transaction {id} is not voided")));
                     }
                     Err(e) => return Err(e),

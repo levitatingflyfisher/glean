@@ -38,7 +38,7 @@ fn stub_config(envelopes: Vec<Envelope>, allocs: EnvelopeConfig) -> GleanConfig 
         tithing: TithingConfig {
             base_accounts: vec![],
             exclude_accounts: vec![],
-            rate: 0.10,
+            rate: dec!(0.10),
             paid_accounts: vec!["expenses:giving:tithing".into()],
         },
         sync: SyncConfig {

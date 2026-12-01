@@ -38,7 +38,7 @@ use crate::{
     models::{config::GleanConfig, transaction::Transaction},
 };
 use chrono::Datelike;
-use rusqlite::Connection;
+use crate::index::LedgerIndex;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -183,7 +183,7 @@ pub struct PreviewOverride {
 }
 
 pub fn import_preview(
-    conn: &Connection,
+    index: &LedgerIndex,
     config: &GleanConfig,
     csv_path: &Path,
     journal_dir: &Path,
@@ -206,7 +206,7 @@ pub fn import_preview(
     let (institution, records) = if is_pdf_path(csv_path) {
         let text = extract_pdf_text(csv_path)?;
         if let Some(layout) = detect_paystub(&text) {
-            return preview_paystub(conn, config, &text, layout, csv_path, journal_dir);
+            return preview_paystub(index, config, &text, layout, csv_path, journal_dir);
         }
         pdf_records(&text, csv_path)?
     } else {
@@ -251,7 +251,7 @@ pub fn import_preview(
                     .or_else(|| detect_custom_institution(&headers, &config.import.custom_parsers));
                 if let Some(slug) = custom_slug {
                     return preview_with_custom_parser(
-                        conn, config, csv_path, journal_dir, &slug,
+                        index, config, csv_path, journal_dir, &slug,
                     );
                 }
                 return Err(GleanError::CsvError(
@@ -279,7 +279,7 @@ pub fn import_preview(
     // 4. Find duplicates, on the leg this statement books to (report `B:B-03`).
     let inst_account = institution_account(&institution, &config.import);
     let own_only = config.import.dedup.own_statement_only.contains(&inst_account);
-    let mut duplicates = find_duplicates(conn, &candidates, &inst_account, config.paystub.match_window_days, own_only)?;
+    let mut duplicates = find_duplicates(index, &candidates, &inst_account, config.paystub.match_window_days, own_only)?;
     {
         // A voided entry is out of the cache but must not come back as new.
         let live: HashSet<usize> = duplicates.iter().map(|d| d.candidate_index).collect();
@@ -350,14 +350,14 @@ fn pdf_records(text: &str, path: &Path) -> Result<(Institution, Vec<crate::impor
 /// `path` is the file the text came from: it is recorded as the import's
 /// source and copied as the statement on commit.
 pub fn import_preview_pdf_text(
-    conn: &Connection,
+    index: &LedgerIndex,
     config: &GleanConfig,
     text: &str,
     path: &Path,
     journal_dir: &Path,
 ) -> Result<ImportPreview> {
     if let Some(layout) = detect_paystub(text) {
-        return preview_paystub(conn, config, text, layout, path, journal_dir);
+        return preview_paystub(index, config, text, layout, path, journal_dir);
     }
     let (institution, records) = pdf_records(text, path)?;
     let source_file = path.to_string_lossy().to_string();
@@ -367,7 +367,7 @@ pub fn import_preview_pdf_text(
     apply_rules(&mut candidates, &config.rules);
     let inst_account = institution_account(&institution, &config.import);
     let own_only = config.import.dedup.own_statement_only.contains(&inst_account);
-    let mut duplicates = find_duplicates(conn, &candidates, &inst_account, config.paystub.match_window_days, own_only)?;
+    let mut duplicates = find_duplicates(index, &candidates, &inst_account, config.paystub.match_window_days, own_only)?;
     {
         let live: HashSet<usize> = duplicates.iter().map(|d| d.candidate_index).collect();
         duplicates.extend(find_voided_duplicates(journal_dir, &candidates, &inst_account, own_only, &live));
@@ -397,7 +397,7 @@ pub fn import_preview_pdf_text(
 /// payee rule written for the bank's deposit line would rewrite the first
 /// income leg of a split it was never meant for.
 fn preview_paystub(
-    conn: &Connection,
+    index: &LedgerIndex,
     config: &GleanConfig,
     text: &str,
     layout: crate::importer::paystub::PaystubLayout,
@@ -415,9 +415,9 @@ fn preview_paystub(
     let inst_account = built.net_legs.first().map(|(a, _)| a.clone()).unwrap_or_default();
 
     let duplicates: Vec<DuplicateInfo> =
-        find_paystub_duplicate(conn, &built.tx, &built.net_legs)?.into_iter().collect();
+        find_paystub_duplicate(index, &built.tx, &built.net_legs)?.into_iter().collect();
     let (new_transactions, deposits) = if duplicates.is_empty() {
-        let deposits = match_deposits(conn, stub.pay_date, &built.net_legs, config.paystub.match_window_days)?;
+        let deposits = match_deposits(index, stub.pay_date, &built.net_legs, config.paystub.match_window_days)?;
         (vec![built.tx], deposits)
     } else {
         (Vec::new(), Vec::new())
@@ -451,17 +451,17 @@ fn preview_paystub(
 ///   (b) `import_preview_with_custom_slug`, the explicit GUI entry point after
 ///       the user saves a brand-new column mapping.
 pub fn import_preview_with_custom_slug(
-    conn: &Connection,
+    index: &LedgerIndex,
     config: &GleanConfig,
     csv_path: &Path,
     journal_dir: &Path,
     slug: &str,
 ) -> Result<ImportPreview> {
-    preview_with_custom_parser(conn, config, csv_path, journal_dir, slug)
+    preview_with_custom_parser(index, config, csv_path, journal_dir, slug)
 }
 
 fn preview_with_custom_parser(
-    conn: &Connection,
+    index: &LedgerIndex,
     config: &GleanConfig,
     csv_path: &Path,
     journal_dir: &Path,
@@ -485,7 +485,7 @@ fn preview_with_custom_parser(
     apply_rules(&mut candidates, &config.rules);
     let inst_account = custom_parser_account(&custom, &config.import);
     let own_only = config.import.dedup.own_statement_only.contains(&inst_account);
-    let mut duplicates = find_duplicates(conn, &candidates, &inst_account, config.paystub.match_window_days, own_only)?;
+    let mut duplicates = find_duplicates(index, &candidates, &inst_account, config.paystub.match_window_days, own_only)?;
     {
         // A voided entry is out of the cache but must not come back as new.
         let live: HashSet<usize> = duplicates.iter().map(|d| d.candidate_index).collect();
@@ -633,67 +633,9 @@ pub(crate) fn import_commit_full(
     }
 
     // Generate a fresh batch id and stamp it on every transaction via the
-    // writer's batch-tag emission.
+    // writer's batch-tag emission (`; glean-import-batch: <batch_id>`).
+    // Active batches are derived directly from the journals (no sidecar file).
     let batch_id = uuid::Uuid::new_v4().to_string();
-
-    // The sidecar entry is written BEFORE the journal, and its failure aborts
-    // the commit (report B:B-07). The sidecar is what `undo_import_batch` looks
-    // up (`store.rs:646-651`); writing it last meant a sidecar failure left
-    // batch-tagged transactions in the journal with nothing to undo them by,
-    // and `let _ = …` meant the user was told the import succeeded. In this
-    // order the worst case is an orphan sidecar entry naming a batch that was
-    // never written — inert, since undo finds no matching transactions.
-    {
-        let dir = journal_dir;
-        let institution = preview.custom_parser_slug.clone()
-            .unwrap_or_else(|| preview.institution.slug().to_string());
-        let entry = crate::importer::batches::ImportBatchEntry {
-            batch_id:      batch_id.clone(),
-            committed_at:  chrono::Utc::now().to_rfc3339(),
-            institution,
-            tx_count:      to_write.len(),
-            source_file:   preview.source_path.to_string_lossy().to_string(),
-            // Relative to the journal dir, never absolute (report B:B-24).
-            // `GleanStore::from_dir` canonicalises the journal dir, so storing
-            // `journal_path` verbatim recorded an absolute path that stopped
-            // resolving the moment the data directory was moved, renamed or
-            // restored from a backup — and a directory of plain-text files is
-            // exactly the thing people move.
-            //
-            // The one case `sidecar_journal_path` cannot make relative is a
-            // journal outside the data dir, which it then records absolutely so
-            // undo still resolves it (`Path::join` passes an absolute component
-            // through). That is a legacy shape, not a supported one: every
-            // journal path glean builds comes from
-            // `journal_path_for(&self.journal_dir, ..)`, so reaching the
-            // fallback means something handed the pipeline a path from outside
-            // the store — hence the assertion rather than a silent revert.
-            // G2 mirrors this exactly, fallback included.
-            journal_files: {
-                // Every month file the batch writes, so `undo --batch` finds
-                // every row.
-                let mut files: Vec<String> = groups.iter().map(|(journal_path, _)| {
-                    debug_assert!(
-                        journal_path.starts_with(dir),
-                        "journal path {:?} is outside the data dir {:?}; the sidecar \
-                         entry will fall back to an absolute path",
-                        journal_path, dir,
-                    );
-                    sidecar_journal_path(journal_path, dir)
-                }).collect();
-                // A paystub's batch also names the journals of the deposits it
-                // voids, so undoing the batch knows where to restore them.
-                if let Some(p) = &preview.paystub {
-                    for (_, jf) in p.deposits_to_void() {
-                        let rel = sidecar_journal_path(jf, dir);
-                        if !files.contains(&rel) { files.push(rel); }
-                    }
-                }
-                files
-            },
-        };
-        crate::importer::batches::append_entry(dir, &entry)?;
-    }
 
     // A write that fails part-way leaves the earlier months written; the
     // store records the operation either way ("stopped part-way"), so
@@ -745,24 +687,6 @@ fn group_by_month(journal_dir: &Path, txs: &[Transaction]) -> Vec<(PathBuf, Vec<
 /// bytes wherever it was written. (Unix reads a Windows-written backslash name
 /// as one legal filename component, so this is not recoverable after the fact;
 /// it has to be written portably.)
-///
-/// A path *outside* `journal_dir` cannot be made relative, and is recorded
-/// verbatim so it still resolves — `Path::join` returns an absolute component
-/// unchanged. Deliberately not run through the component join: the root
-/// component stringifies as `/`, so joining would double the separator on unix
-/// and mangle the drive prefix on Windows.
-fn sidecar_journal_path(journal_path: &Path, journal_dir: &Path) -> String {
-    match journal_path.strip_prefix(journal_dir) {
-        Ok(rel) => rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/"),
-        Err(_) => journal_path.to_string_lossy().to_string(),
-    }
-}
-
-
 /// True when the file holds nothing but an optional UTF-8 BOM and the bytes
 /// space, tab, CR and LF — no header and no rows. The byte set is spelled
 /// out (not `is_ascii_whitespace`) so every implementation agrees on it.
@@ -798,39 +722,29 @@ fn read_csv_headers(path: &Path) -> Result<Vec<String>> {
 /// error). A deposit one stub of the batch will void is not offered to a
 /// later stub, so two stubs never claim one deposit.
 pub fn import_preview_batch(
-    conn: &Connection,
+    index: &LedgerIndex,
     config: &GleanConfig,
     paths: &[PathBuf],
     journal_dir: &Path,
 ) -> Result<Vec<Result<ImportPreview>>> {
-    conn.execute_batch("SAVEPOINT glean_batch_preview")?;
-    let out = preview_each_on_top(conn, config, paths, journal_dir);
-    let rolled_back = conn.execute_batch(
-        "ROLLBACK TO glean_batch_preview; RELEASE glean_batch_preview",
-    );
-    let out = out?;
-    rolled_back?;
-    Ok(out)
+    let mut scratch = index.clone();
+    preview_each_on_top(&mut scratch, config, paths, journal_dir)
 }
 
 fn preview_each_on_top(
-    conn: &Connection,
+    index: &mut LedgerIndex,
     config: &GleanConfig,
     paths: &[PathBuf],
     journal_dir: &Path,
 ) -> Result<Vec<Result<ImportPreview>>> {
     use crate::importer::paystub::ledger::DepositStatus;
-    // Deposits an earlier stub of the batch will void. They stay in the
-    // cache — a re-downloaded statement in the same batch must still find
-    // its deposit a duplicate, or it would book it live again after the void
-    // — and a later stub just may not claim one a second time.
     let mut claimed: HashSet<uuid::Uuid> = HashSet::new();
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
-        let mut p = import_preview(conn, config, path, journal_dir);
+        let mut p = import_preview(index, config, path, journal_dir);
         if let Ok(p) = &mut p {
             for tx in &p.new_transactions {
-                crate::db::cache::insert_transaction(conn, tx)?;
+                index.push_ephemeral_transaction(tx.clone());
             }
             if let Some(stub) = p.paystub.as_mut() {
                 for d in &mut stub.deposits {
@@ -855,10 +769,9 @@ pub struct FolderImportPreview {
     pub total_duplicates: usize,
 }
 
-/// Scan `dir_path` for all `.csv` and `.pdf` files, run `import_preview` on each silently.
-/// Files that produce errors are logged in `errors` and skipped; they do not abort the batch.
+/// Scan `dir_path` for all `.csv` and `.pdf` files, run `import_preview` on each.
 pub fn import_folder(
-    conn: &Connection,
+    index: &LedgerIndex,
     config: &GleanConfig,
     dir_path: &Path,
     journal_dir: &Path,
@@ -876,12 +789,12 @@ pub fn import_folder(
             }
         })
         .collect();
-    paths.sort(); // deterministic order
+    paths.sort();
 
     let mut previews = Vec::new();
     let mut errors   = Vec::new();
 
-    for (path, p) in paths.iter().zip(import_preview_batch(conn, config, &paths, journal_dir)?) {
+    for (path, p) in paths.iter().zip(import_preview_batch(index, config, &paths, journal_dir)?) {
         match p {
             Ok(p)  => previews.push(p),
             Err(e) => errors.push((path.clone(), e.to_string())),
@@ -913,49 +826,31 @@ mod tests {
         let dir     = PathBuf::from("/home/user/.glean/data");
         let journal = dir.join("2026").join("03-march.journal");
 
-        let stored = sidecar_journal_path(&journal, &dir);
+        let stored = crate::importer::batches::relative_journal_path(&journal, &dir);
 
-        assert_eq!(
-            stored, "2026/03-march.journal",
-            "the sidecar records the journal path relative to the data dir, \
-             separated by '/'"
-        );
-        // The invariant, stated where it can be checked on any platform. On a
-        // unix host this cannot fail (the native separator is already '/'), so
-        // it is a pin on the contract rather than a reproduction of the bug —
-        // on Windows it is the bug, and it is the assertion that catches it.
-        assert!(
-            !stored.contains('\\'),
-            "a backslash in the sidecar is a path another platform cannot resolve"
-        );
+        assert_eq!(stored, "2026/03-march.journal");
+        assert!(!stored.contains('\\'));
     }
 
     #[test]
     fn b_24_sidecar_path_joins_components_rather_than_stringifying() {
-        // Pins the implementation, not the portability contract: joining
-        // `Components` normalises away a redundant `.`, which stringifying the
-        // stripped `Path` would have preserved. This is the half of the
-        // difference a unix host can actually observe.
         let dir     = PathBuf::from("/home/user/.glean/data");
         let journal = dir.join("2026").join(".").join("03-march.journal");
 
-        assert_eq!(sidecar_journal_path(&journal, &dir), "2026/03-march.journal");
+        assert_eq!(
+            crate::importer::batches::relative_journal_path(&journal, &dir),
+            "2026/03-march.journal"
+        );
     }
 
     #[test]
     fn b_24_sidecar_path_outside_the_data_dir_stays_absolute_and_verbatim() {
-        // The fallback that keeps a journal living outside the data dir
-        // resolvable: `Path::join` returns an absolute component unchanged, so
-        // undo still finds it. It must *not* be run through the component join
-        // — the root component stringifies as "/" and joining would produce a
-        // doubled separator here and a mangled drive prefix on Windows.
         let dir     = PathBuf::from("/home/user/.glean/data");
         let journal = PathBuf::from("/srv/shared/2026/03-march.journal");
 
         assert_eq!(
-            sidecar_journal_path(&journal, &dir),
+            crate::importer::batches::relative_journal_path(&journal, &dir),
             "/srv/shared/2026/03-march.journal",
-            "a journal outside the data dir is recorded verbatim, not re-joined"
         );
     }
 }

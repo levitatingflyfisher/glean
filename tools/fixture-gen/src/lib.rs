@@ -570,11 +570,7 @@ fn glean_toml() -> String {
 [tithing]
 base_accounts = ["income:salary"]
 exclude_accounts = ["expenses:taxes"]
-rate = 0.10
-
-[sync]
-journal_dir = "."
-cache_path = ":memory:"
+rate = "0.10"
 
 # Imports from these statement formats land on the sample accounts.
 [import.accounts]
@@ -710,11 +706,7 @@ account liabilities:credit:sample-card
     let config = r#"[tithing]
 base_accounts = ["income:salary"]
 exclude_accounts = []
-rate = 0.10
-
-[sync]
-journal_dir = "."
-cache_path = ":memory:"
+rate = "0.10"
 "#
     .to_string();
     (journal, accounts, config)

@@ -601,15 +601,22 @@ fn c_03_spending_chart_honours_is_budgeted_like_the_expense_bar() {
     expenses:retirement  $250.00
     assets:checking     -$250.00
 
-2026-01-16 * 401k contribution (child account, not flagged)
+2026-01-16 * 401k contribution (inherits parent non-budgeted flag)
     expenses:retirement:401k  $40.00
     assets:checking          -$40.00
+
+2026-01-17 * Explicit child override (budgeted)
+    expenses:retirement:fees  $15.00
+    assets:checking          -$15.00
 ";
     const ACCTS: &str = "account assets:checking
 account income:salary
 
 account expenses:retirement
     ; glean-is-budgeted: false
+
+account expenses:retirement:fees
+    ; glean-is-budgeted: true
 ";
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("glean.toml"), TOML).unwrap();
@@ -626,13 +633,14 @@ account expenses:retirement
         spend_total, flow[0].expense,
         "one screen, one month: the spending chart and the expense bar must agree"
     );
-    assert_eq!(spend_total, dec!(40.00), "the non-budgeted $250.00 is excluded");
+    assert_eq!(
+        spend_total,
+        dec!(15.00),
+        "both parent ($250) and inherited child ($40) are excluded; explicit child override ($15) counts"
+    );
     assert_eq!(spending.len(), 1);
     assert_eq!(spending[0].category, "expenses:retirement");
-    assert_eq!(
-        spending[0].amount, dec!(40.00),
-        "the unflagged child still counts — the flag is exact-name, not subtree"
-    );
+    assert_eq!(spending[0].amount, dec!(15.00));
 }
 
 // ── A-DB-4b: net_worth_monthly ignored a bare `assets` / `liabilities` account ──

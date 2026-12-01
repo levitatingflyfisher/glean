@@ -22,6 +22,7 @@
 
 use crate::error::{GleanError, Result};
 use crate::fs_util::atomic_write;
+use rust_decimal::Decimal;
 use std::path::{Path, PathBuf};
 
 /// What a folder holds, as far as setting up a journal is concerned.
@@ -79,7 +80,7 @@ pub fn probe_dir(dir: &Path) -> DirState {
 pub struct InitOptions {
     /// Giving target as a fraction of income (0.10 = 10 %). `None` or 0 is
     /// tithing off.
-    pub tithing_rate: Option<f64>,
+    pub tithing_rate: Option<Decimal>,
     /// The year folder to create. Defaults to the current year.
     pub year: Option<i32>,
 }
@@ -106,10 +107,10 @@ pub const GITIGNORE_LINE: &str = ".glean/";
 /// nothing, if `glean.toml` is already there (or in `../config/`); keeps an
 /// existing `accounts.journal` byte-for-byte.
 pub fn init_journal_dir(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
-    let rate = opts.tithing_rate.unwrap_or(0.0);
-    if !(0.0..=1.0).contains(&rate) || !rate.is_finite() {
+    let rate = opts.tithing_rate.unwrap_or(Decimal::ZERO);
+    if rate < Decimal::ZERO || rate > Decimal::ONE {
         return Err(GleanError::ValidationError(format!(
-            "Tithing rate must be a number from 0 (off) to 1, got {rate} — e.g. 0.10 for 10%"
+            "Tithing rate must be a number from 0 (off) to 1, got {rate} - e.g. 0.10 for 10%"
         )));
     }
     let year = opts.year.unwrap_or_else(|| chrono::Datelike::year(&chrono::Local::now().date_naive()));
@@ -188,11 +189,15 @@ pub fn init_journal_dir(dir: &Path, opts: &InitOptions) -> Result<InitReport> {
 const GITIGNORE_COMMENT: &str =
     "# glean's working state: undo history, write lock, archived conflict copies.\n";
 
-fn glean_toml(rate: f64) -> String {
-    let tithing = if rate > 0.0 {
-        format!("rate             = {rate}                   # {}% of income", (rate * 100.0).round())
+fn glean_toml(rate: Decimal) -> String {
+    let tithing = if rate > Decimal::ZERO {
+        let pct = (rate * Decimal::ONE_HUNDRED).round_dp(0);
+        format!(
+            "rate             = \"{}\"               # {pct}% of income",
+            rate.normalize()
+        )
     } else {
-        "rate             = 0.0                  # off. e.g. 0.10 to give 10% of income".to_string()
+        "rate             = \"0\"                  # off. e.g. \"0.10\" to give 10% of income".to_string()
     };
     format!(
         "\

@@ -30,9 +30,7 @@ pub fn render_patch(config_path: &Path, patch: &ConfigPatch) -> Result<String> {
         .map_err(|e| GleanError::ConfigError(e.to_string()))?;
 
     if let Some(rate) = patch.tithing_rate {
-        // Round to 6dp to avoid f64 precision noise (rate = 0.15, not 0.15000000000000002)
-        let rounded = format!("{:.6}", rate).parse::<f64>().unwrap_or(rate);
-        doc["tithing"]["rate"] = toml_edit::value(rounded);
+        doc["tithing"]["rate"] = toml_edit::value(rate.normalize().to_string());
     }
     if let Some(ref accounts) = patch.tithing_base_accounts {
         let mut arr = toml_edit::Array::new();
@@ -344,7 +342,7 @@ account = "expenses:shopping"
         let mut f = NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut f, sample_toml().as_bytes()).unwrap();
         let patch = ConfigPatch {
-            tithing_rate: Some(0.15),
+            tithing_rate: Some(rust_decimal_macros::dec!(0.15)),
             tithing_base_accounts: None,
             tithing_exclude_accounts: None,
             tithing_paid_accounts:    None,
@@ -363,7 +361,9 @@ account = "expenses:shopping"
         };
         apply_patch(f.path(), &patch).unwrap();
         let result = std::fs::read_to_string(f.path()).unwrap();
-        assert!(result.contains("rate = 0.15"));
+        assert!(result.contains(r#"rate = "0.15""#), "got:\n{result}");
+        let cfg: crate::models::config::GleanConfig = toml::from_str(&result).unwrap();
+        assert_eq!(cfg.tithing.rate, rust_decimal_macros::dec!(0.15));
         // Other fields preserved
         assert!(result.contains(r#"journal_dir = "/test/journal""#));
         assert!(result.contains("Amazon"));
@@ -390,11 +390,11 @@ account = "expenses:shopping"
         // create the table, not fail, and the result must load.
         let mut f = NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut f, b"[import.accounts]\n").unwrap();
-        let patch = ConfigPatch { tithing_rate: Some(0.1), ..Default::default() };
+        let patch = ConfigPatch { tithing_rate: Some(rust_decimal_macros::dec!(0.1)), ..Default::default() };
         apply_patch(f.path(), &patch).unwrap();
         let result = std::fs::read_to_string(f.path()).unwrap();
         let cfg: crate::models::config::GleanConfig = toml::from_str(&result).unwrap();
-        assert_eq!(cfg.tithing.rate, 0.1);
+        assert_eq!(cfg.tithing.rate, rust_decimal_macros::dec!(0.1));
         assert_eq!(cfg.tithing.base_accounts, vec!["income:salary".to_string()]);
     }
 

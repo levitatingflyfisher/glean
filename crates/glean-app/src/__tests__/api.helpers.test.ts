@@ -9,7 +9,7 @@ import {
   spendingByCategory, incomeVsExpense, getYearlyMonthlyData, scopeTotals,
   EVERYTHING, tagScope, isEverything, describeScope, getDashboard, removeTags,
 } from '../api';
-import { primaryPosting, transferView, internalTarget, tagValidationError } from '../helpers';
+import { primaryPosting, householdTransfer, internalTarget } from '../helpers';
 import type { Transaction, CategorizationRule } from '../types';
 
 // Shared factory: a transaction with the given postings, everything else stubbed.
@@ -131,56 +131,40 @@ describe('primaryPosting', () => {
   });
 });
 
-// ── transferView ────────────────────────────────────────────────────────────
-describe('transferView', () => {
-  it('returns null for a normal expense (has a category leg)', () => {
-    const tx = txWith([
-      { account: 'expenses:food',   amount: '10.00'  },
-      { account: 'assets:checking', amount: '-10.00' },
-    ]);
-    expect(transferView(tx)).toBeNull();
+// ── householdTransfer (GL-07: reads backend-computed tx.household) ──────────
+describe('householdTransfer', () => {
+  it('returns null for normal expenses and undefined household', () => {
+    expect(householdTransfer(undefined)).toBeNull();
+    expect(householdTransfer({ flow: 'out', amount: '-10.00', moved: '10.00', from: null, to: null })).toBeNull();
   });
 
-  it('returns null for a single-posting transaction', () => {
-    const tx = txWith([{ account: 'assets:checking', amount: '5.00' }]);
-    expect(transferView(tx)).toBeNull();
-  });
-
-  it('reads from (negative leg) → to (positive leg) with the magnitude', () => {
-    const tx = txWith([
-      { account: 'assets:debit:wallet',         amount: '98.00'  },  // made-up amount
-      { account: 'assets:checking:main', amount: '-98.00' },  // made-up amount
-    ]);
-    expect(transferView(tx)).toEqual({
+  it('projects a backend transfer with from -> to and magnitude', () => {
+    expect(householdTransfer({
+      flow: 'transfer',
+      amount: '0',
+      moved: '98.00', // made-up amount
       from: 'assets:checking:main',
-      to:   'assets:debit:wallet',
-      amount: '98.00',  // made-up amount
+      to: 'assets:debit:wallet',
+    })).toEqual({
+      from: 'assets:checking:main',
+      to: 'assets:debit:wallet',
+      amount: '98.00', // made-up amount
       internal: false,
     });
   });
 
-  it('marks a same-account net-zero self-transfer as internal', () => {
-    const tx = txWith([
-      { account: 'assets:checking:main', amount: '63.17'  },  // made-up amount
-      { account: 'assets:checking:main', amount: '-63.17' },  // made-up amount
-    ]);
-    const v = transferView(tx)!;
+  it('marks a same-account transfer as internal', () => {
+    const v = householdTransfer({
+      flow: 'transfer',
+      amount: '0',
+      moved: '63.17', // made-up amount
+      from: 'assets:checking:main',
+      to: 'assets:checking:main',
+    })!;
     expect(v.internal).toBe(true);
     expect(v.from).toBe('assets:checking:main');
     expect(v.to).toBe('assets:checking:main');
-    expect(v.amount).toBe('63.17');  // made-up amount
-  });
-
-  it('handles a >2-leg transfer by taking the extreme legs', () => {
-    const tx = txWith([
-      { account: 'assets:a', amount: '-100.00' },
-      { account: 'assets:b', amount: '30.00'   },
-      { account: 'assets:c', amount: '70.00'   },
-    ]);
-    const v = transferView(tx)!;
-    expect(v.from).toBe('assets:a');
-    expect(v.to).toBe('assets:c');
-    expect(v.amount).toBe('70.00');
+    expect(v.amount).toBe('63.17'); // made-up amount
   });
 });
 
@@ -208,61 +192,6 @@ describe('internalTarget', () => {
       { account: 'assets:checking:main', amount: '-98.00' },  // made-up amount
     ]);
     expect(internalTarget(tx)).toBeNull();
-  });
-});
-
-// ── tagValidationError — the client-side mirror of the core's validate_tag ────
-// A:A-JR-3. Review.tsx now writes the account+flag first and tags second, so
-// the core can no longer reject a bad tag before the first journal write.
-// These pin the rule AND the order of the checks: the message a household sees
-// has to be the one glean-core would have produced.
-describe('tagValidationError', () => {
-  it('accepts a well-formed key:value tag', () => {
-    expect(tagValidationError('trip:sample-2026')).toBeNull();
-  });
-
-  it('accepts a tag with surrounding whitespace (the core trims first)', () => {
-    expect(tagValidationError('  trip:sample-2026  ')).toBeNull();
-  });
-
-  it('rejects an empty tag', () => {
-    expect(tagValidationError('   ')).toBe('Validation error: Tag cannot be empty');
-  });
-
-  it('rejects a tag with no colon', () => {
-    expect(tagValidationError('japan')).toBe(
-      'Validation error: Tag must contain exactly one \':\' separator: "japan"');
-  });
-
-  it('rejects a tag with two colons', () => {
-    expect(tagValidationError('trip:sample:2026')).toBe(
-      'Validation error: Tag must contain exactly one \':\' separator: "trip:sample:2026"');
-  });
-
-  it('reports the missing separator BEFORE the comma rule, as the core does', () => {
-    // No colon and a comma: validate_tag's colon check runs first, so this is
-    // a separator error, not a delimiter error.
-    expect(tagValidationError('trip, sample')).toBe(
-      'Validation error: Tag must contain exactly one \':\' separator: "trip, sample"');
-  });
-
-  it('rejects an empty key or value', () => {
-    expect(tagValidationError(':japan')).toBe(
-      'Validation error: Tag key and value must both be non-empty: ":japan"');
-    expect(tagValidationError('trip:')).toBe(
-      'Validation error: Tag key and value must both be non-empty: "trip:"');
-  });
-
-  it('rejects interior whitespace', () => {
-    expect(tagValidationError('trip: sample')).toBe(
-      'Validation error: Tag must not contain whitespace in key or value: "trip: sample"');
-  });
-
-  it('rejects the hledger delimiters', () => {
-    expect(tagValidationError('trip:sample;boom')).toBe(
-      'Validation error: Tag must not contain \';\' or \',\' (hledger delimiters): "trip:sample;boom"');
-    expect(tagValidationError('trip:sample,boom')).toBe(
-      'Validation error: Tag must not contain \';\' or \',\' (hledger delimiters): "trip:sample,boom"');
   });
 });
 

@@ -1,17 +1,27 @@
-//! wasm bridge for the glean **read-only viewer**.
+//! wasm bridge for the glean read-only viewer.
 //!
-//! One public function, [`analyze`], takes journal text (+ optional
-//! accounts.journal text, + optional glean.toml text) and returns a JSON
-//! read-model for the dashboard. All the money math is done by the REAL
-//! `glean-core` engine compiled to wasm — this file only marshals strings in
-//! and JSON out. Nothing is a reimplementation.
-//!
-//! Contract: every fallible step is funnelled through `Result`; on ANY error
-//! we return `{"error": "..."}` rather than panicking across the wasm
-//! boundary. Money values are serialized as **strings** (never floats) to
-//! preserve exact `Decimal` cents, matching glean's desktop DTO convention.
+//! Exposes [`analyze`] and [`analyze_with_config`] backed directly by the
+//! canonical workspace [`glean_domain`] crate (`LedgerIndex`, exact `Decimal`
+//! analytics, and `HouseholdAmount`). Zero SQLite, zero C toolchain, zero
+//! reimplementation of domain math.
 
-use glean_core::store::GleanStore;
+use chrono::NaiveDate;
+use glean_domain::{
+    analytics::{
+        envelopes::compute_envelope_status,
+        five_numbers::{compute_five_numbers, compute_five_numbers_year, FiveNumbers},
+        reports::{income_vs_expense_monthly, net_worth_monthly},
+        tithing::compute_tithing,
+    },
+    household::HouseholdAmount,
+    index::LedgerIndex,
+    models::{budget_ledger::BudgetLedger, config::GleanConfig, transaction::Transaction},
+    parser::{
+        accounts::parse_accounts_str, config::parse_config_str,
+        journal::parse_journal_str_with_tx_tags,
+    },
+    scope::Scope,
+};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -19,29 +29,18 @@ use wasm_bindgen::prelude::*;
 /// How many trailing months of trend (net-worth / income-vs-expense) to emit.
 const TREND_MONTHS_CAP: usize = 24;
 
-// ─── JSON read-model (all money as strings) ──────────────────────────────
-
 #[derive(Serialize)]
 struct ReadModel {
-    /// The reporting period = the calendar month of the newest transaction.
     period: Period,
     five_numbers_month: FiveNums,
     five_numbers_year: FiveNums,
-    /// Spending by category (first two account segments) for `period`.
     categories_month: Vec<CategorySpend>,
-    /// Spending by category for the whole `period.year`.
     categories_year: Vec<CategorySpend>,
-    /// Trailing net-worth trend, oldest first.
     net_worth_trend: Vec<NetWorthPoint>,
-    /// Trailing income-vs-expense trend, oldest first.
     income_expense_trend: Vec<IncomeExpensePoint>,
-    /// Cumulative balance of every account, all time.
     account_balances: Vec<CategorySpend>,
-    /// All transactions, newest first.
     transactions: Vec<TxView>,
-    /// Present only when a glean.toml with tithing base accounts was supplied.
     tithing: Option<Tithing>,
-    /// Present only when the supplied glean.toml declares `[[envelope]]`s.
     envelopes: Option<Vec<Envelope>>,
     meta: Meta,
 }
@@ -97,10 +96,10 @@ struct TxView {
     date: String,
     payee: String,
     reviewed: bool,
-    /// Net expense-or-income magnitude for quick display: sum of the
-    /// `expenses:`/`income:` posting legs (income shown positive). Falls back
-    /// to the first posting's amount when there is no category leg.
+    /// Signed household-side amount derived from `Transaction::household()` (`GL-07`).
     amount: String,
+    /// Full canonical household reading (flow, signed amount, transfer endpoints).
+    household: HouseholdAmount,
     notes: Option<String>,
     postings: Vec<PostingView>,
 }
@@ -130,23 +129,17 @@ struct Meta {
     date_min: Option<String>,
     date_max: Option<String>,
     has_config: bool,
-    /// True when the config supplied real tithing base accounts / envelopes.
     config_active: bool,
     engine: &'static str,
 }
 
-// ─── Public entry points ─────────────────────────────────────────────────
-
-/// Analyze journal (+ accounts) text and return the dashboard JSON.
-/// `accounts` may be empty. See [`analyze_with_config`] to also pass a
-/// glean.toml (enables tithing + envelope figures).
+/// Analyze journal (+ optional accounts) text and return dashboard JSON.
 #[wasm_bindgen]
 pub fn analyze(journal: &str, accounts: &str) -> String {
     analyze_with_config(journal, accounts, "")
 }
 
-/// Like [`analyze`] but also parses a `glean.toml` string so config-dependent
-/// reports (tithing, envelopes) compute against the user's real settings.
+/// Analyze journal, accounts, and optional `glean.toml` text via `glean-domain`.
 #[wasm_bindgen]
 pub fn analyze_with_config(journal: &str, accounts: &str, config_toml: &str) -> String {
     match build_read_model(journal, accounts, config_toml) {
@@ -162,10 +155,7 @@ pub fn version() -> String {
     format!("glean-wasm {}", env!("CARGO_PKG_VERSION"))
 }
 
-// ─── Internals ───────────────────────────────────────────────────────────
-
 fn error_json(msg: &str) -> String {
-    // Hand-roll so this can never itself fail.
     let escaped = msg.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
     format!("{{\"error\":\"{escaped}\"}}")
 }
@@ -176,51 +166,59 @@ fn dec(d: Decimal) -> String {
 
 fn build_read_model(journal: &str, accounts: &str, config_toml: &str) -> Result<ReadModel, String> {
     let has_config = !config_toml.trim().is_empty();
-    let store = GleanStore::from_strs_with_config(journal, accounts, config_toml)
-        .map_err(|e| format!("parse/build failed: {e}"))?;
+    let mut cfg = if has_config {
+        parse_config_str(config_toml).map_err(|e| format!("config parse failed: {e}"))?
+    } else {
+        GleanConfig::default()
+    };
+    let budget_ledger = BudgetLedger::from_str_with_legacy_fallback(None, &cfg.envelope_allocations)
+        .map_err(|e| format!("budget ledger failed: {e}"))?;
+    cfg.envelope_allocations = budget_ledger.to_envelope_config();
 
-    // All transactions (ascending by date) — used both for the table and to
-    // discover the reporting window from the data itself (no system clock).
-    let all_txns = store
-        .export_transactions(None, None)
-        .map_err(|e| format!("load transactions failed: {e}"))?;
+    let parsed_accounts =
+        parse_accounts_str(accounts).map_err(|e| format!("accounts parse failed: {e}"))?;
+    let parsed_txns = parse_journal_str_with_tx_tags(journal, "viewer.journal", "viewer.journal")
+        .map_err(|e| format!("journal parse failed: {e}"))?;
 
-    let (date_min, date_max) = date_bounds(&all_txns);
+    let index = LedgerIndex::build(&parsed_accounts, parsed_txns)
+        .map_err(|e| format!("index build failed: {e}"))?;
 
-    // Reporting period = calendar month of the newest transaction. Empty
-    // journal → default to a harmless month; every figure will be zero.
+    let all_txns = &index.transactions;
+    let (date_min, date_max) = date_bounds(all_txns);
     let (year, month) = match date_max.as_deref() {
         Some(d) => (year_of(d), month_of(d)),
         None => (1970, 1),
     };
 
     let five_month = to_five(
-        store
-            .five_numbers(year, month)
+        compute_five_numbers(&index, &cfg, year, month)
             .map_err(|e| format!("five_numbers failed: {e}"))?,
     );
     let five_year = to_five(
-        store
-            .five_numbers_year(year)
+        compute_five_numbers_year(&index, &cfg, year)
             .map_err(|e| format!("five_numbers_year failed: {e}"))?,
     );
 
-    let categories_month = store
-        .category_spending(year, month)
-        .map_err(|e| format!("category_spending failed: {e}"))?
+    let (next_y, next_m) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let month_from = format!("{year}-{month:02}-01");
+    let month_to = format!("{next_y}-{next_m:02}-01");
+    let year_from = format!("{year}-01-01");
+    let year_to = format!("{}-01-01", year + 1);
+    let empty_scope = Scope::default();
+
+    let categories_month = index
+        .spending_between(&month_from, &month_to, &empty_scope)
         .into_iter()
         .map(|(account, amount)| CategorySpend { account, amount: dec(amount) })
         .collect();
-    let categories_year = store
-        .category_spending_year(year)
-        .map_err(|e| format!("category_spending_year failed: {e}"))?
+    let categories_year = index
+        .spending_between(&year_from, &year_to, &empty_scope)
         .into_iter()
         .map(|(account, amount)| CategorySpend { account, amount: dec(amount) })
         .collect();
 
     let months = month_window(date_min.as_deref(), date_max.as_deref());
-    let net_worth_trend = store
-        .net_worth_trend(&months)
+    let net_worth_trend = net_worth_monthly(&index, &months)
         .map_err(|e| format!("net_worth_trend failed: {e}"))?
         .into_iter()
         .map(|m| NetWorthPoint {
@@ -230,8 +228,7 @@ fn build_read_model(journal: &str, accounts: &str, config_toml: &str) -> Result<
             net_worth: dec(m.net_worth),
         })
         .collect();
-    let income_expense_trend = store
-        .income_vs_expense(&months)
+    let income_expense_trend = income_vs_expense_monthly(&index, &months, &empty_scope, &cfg.spread)
         .map_err(|e| format!("income_vs_expense failed: {e}"))?
         .into_iter()
         .map(|m| IncomeExpensePoint {
@@ -242,9 +239,8 @@ fn build_read_model(journal: &str, accounts: &str, config_toml: &str) -> Result<
         })
         .collect();
 
-    let account_balances = store
-        .account_balances()
-        .map_err(|e| format!("account_balances failed: {e}"))?
+    let account_balances = index
+        .account_balance_totals()
         .into_iter()
         .map(|(account, amount)| CategorySpend { account, amount: dec(amount) })
         .collect();
@@ -253,12 +249,9 @@ fn build_read_model(journal: &str, accounts: &str, config_toml: &str) -> Result<
     let mut transactions: Vec<TxView> = all_txns.iter().map(tx_view).collect();
     transactions.reverse();
 
-    // ── Config-dependent extras ──────────────────────────────────────────
-    let cfg = store.get_config();
     let tithing_active = has_config && !cfg.tithing.base_accounts.is_empty();
     let tithing = if tithing_active {
-        let t = store
-            .tithing_status(year)
+        let t = compute_tithing(&index, &cfg, year)
             .map_err(|e| format!("tithing failed: {e}"))?;
         Some(Tithing {
             year,
@@ -272,9 +265,8 @@ fn build_read_model(journal: &str, accounts: &str, config_toml: &str) -> Result<
         None
     };
 
-    let envelopes = if store.has_envelopes() {
-        let statuses = store
-            .get_envelope_status(year, month)
+    let envelopes = if !cfg.envelopes.is_empty() {
+        let statuses = compute_envelope_status(&index, &cfg, year, month)
             .map_err(|e| format!("envelopes failed: {e}"))?;
         Some(
             statuses
@@ -312,12 +304,12 @@ fn build_read_model(journal: &str, accounts: &str, config_toml: &str) -> Result<
             date_max,
             has_config,
             config_active,
-            engine: "glean-core (rusqlite 0.38 / sqlite-wasm-rs)",
+            engine: "glean-domain (pure Rust / wasm32)",
         },
     })
 }
 
-fn to_five(n: glean_core::store::FiveNumbers) -> FiveNums {
+fn to_five(n: FiveNumbers) -> FiveNums {
     FiveNums {
         total_income: dec(n.total_income),
         total_expenses: dec(n.total_expenses),
@@ -328,33 +320,14 @@ fn to_five(n: glean_core::store::FiveNumbers) -> FiveNums {
     }
 }
 
-fn tx_view(tx: &glean_core::store::Transaction) -> TxView {
-    // Display magnitude: prefer the category (expenses/income) legs; income
-    // legs are stored negative (credit) so flip their sign for a positive
-    // "income" reading. Fall back to the first posting when there's no
-    // category leg (e.g. pure transfers).
-    let mut cat_sum = Decimal::ZERO;
-    let mut saw_cat = false;
-    for p in &tx.postings {
-        if p.account.starts_with("expenses:") {
-            cat_sum += p.amount;
-            saw_cat = true;
-        } else if p.account.starts_with("income:") {
-            cat_sum += -p.amount;
-            saw_cat = true;
-        }
-    }
-    let amount = if saw_cat {
-        cat_sum
-    } else {
-        tx.postings.first().map(|p| p.amount).unwrap_or(Decimal::ZERO)
-    };
-
+fn tx_view(tx: &Transaction) -> TxView {
+    let household = tx.household();
     TxView {
         date: tx.date.format("%Y-%m-%d").to_string(),
         payee: tx.payee.clone(),
         reviewed: tx.reviewed,
-        amount: dec(amount),
+        amount: dec(household.amount),
+        household,
         notes: tx.notes.clone(),
         postings: tx
             .postings
@@ -368,10 +341,9 @@ fn tx_view(tx: &glean_core::store::Transaction) -> TxView {
     }
 }
 
-/// Min/max `YYYY-MM-DD` strings over the transaction set.
-fn date_bounds(txns: &[glean_core::store::Transaction]) -> (Option<String>, Option<String>) {
-    let mut min: Option<chrono::NaiveDate> = None;
-    let mut max: Option<chrono::NaiveDate> = None;
+fn date_bounds(txns: &[Transaction]) -> (Option<String>, Option<String>) {
+    let mut min: Option<NaiveDate> = None;
+    let mut max: Option<NaiveDate> = None;
     for t in txns {
         min = Some(min.map_or(t.date, |m| m.min(t.date)));
         max = Some(max.map_or(t.date, |m| m.max(t.date)));
@@ -389,8 +361,6 @@ fn month_of(d: &str) -> u32 {
     d.get(5..7).and_then(|s| s.parse().ok()).unwrap_or(1)
 }
 
-/// Build the trailing month-key window `["YYYY-MM", ...]` (oldest first) that
-/// spans `[date_min, date_max]`, capped to the last `TREND_MONTHS_CAP` months.
 fn month_window(date_min: Option<&str>, date_max: Option<&str>) -> Vec<String> {
     let (Some(lo), Some(hi)) = (date_min, date_max) else {
         return Vec::new();
@@ -407,11 +377,58 @@ fn month_window(date_min: Option<&str>, date_max: Option<&str>) -> Vec<String> {
             m += 1;
         }
         if keys.len() > 600 {
-            break; // absurd-range guard
+            break;
         }
     }
     if keys.len() > TREND_MONTHS_CAP {
         keys = keys.split_off(keys.len() - TREND_MONTHS_CAP);
     }
     keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_read_model_matches_domain_and_uses_household_sign() {
+        let journal = "\
+2026-03-01 * Payroll
+    assets:checking          $4000.00
+    income:salary           -$4000.00
+
+2026-03-05 * Corner Grocery
+    expenses:food:groceries   $200.00
+    assets:checking          -$200.00
+
+2026-03-10 * Card Payment
+    liabilities:credit        $500.00
+    assets:checking          -$500.00
+";
+        let config = "\
+[tithing]
+base_accounts = [\"income:salary\"]
+exclude_accounts = []
+rate = \"0.10\"
+";
+        let raw = analyze_with_config(journal, "", config);
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(val.get("error").is_none(), "unexpected error: {raw}");
+        assert_eq!(val["five_numbers_month"]["total_income"], "4000.00");
+        assert_eq!(val["five_numbers_month"]["total_expenses"], "200.00");
+        assert_eq!(val["five_numbers_month"]["net_worth"], "3800.00");
+        assert_eq!(val["tithing"]["owed"], "400.00");
+
+        let txns = val["transactions"].as_array().unwrap();
+        // Newest first: Card Payment (transfer -> 0), Grocery (-200), Payroll (+4000).
+        assert_eq!(txns[0]["payee"], "Card Payment");
+        assert_eq!(txns[0]["household"]["flow"], "transfer");
+        assert_eq!(txns[0]["amount"], "0");
+        assert_eq!(txns[1]["payee"], "Corner Grocery");
+        assert_eq!(txns[1]["household"]["flow"], "out");
+        assert_eq!(txns[1]["amount"], "-200.00");
+        assert_eq!(txns[2]["payee"], "Payroll");
+        assert_eq!(txns[2]["household"]["flow"], "in");
+        assert_eq!(txns[2]["amount"], "4000.00");
+    }
 }

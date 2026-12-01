@@ -1,9 +1,10 @@
 use crate::error::{GleanError, Result};
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// Returns true if the file has a `.pdf` extension (case-insensitive).
 pub fn is_pdf_path(path: &Path) -> bool {
@@ -13,18 +14,70 @@ pub fn is_pdf_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns true if `pdftotext` is available on PATH.
-pub fn is_pdftotext_available() -> bool {
-    std::process::Command::new("which")
-        .arg("pdftotext")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// Cross-platform lookup of `pdftotext` on `PATH` (`GL-08`).
+/// Replaces Unix-only `Command::new("which")`.
+pub fn find_pdftotext_on_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let candidates: &[&str] = if cfg!(windows) {
+        &["pdftotext.exe", "pdftotext.cmd", "pdftotext.bat", "pdftotext"]
+    } else {
+        &["pdftotext"]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for name in candidates {
+            let full = dir.join(name);
+            if is_executable_file(&full) {
+                return Some(full);
+            }
+        }
+    }
+    None
 }
 
-/// How long `pdftotext` may run before glean gives up on the file. A real
-/// statement converts in well under a second; a hostile PDF crafted to make
-/// the converter spin must not hang the import (security row J5).
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Returns true if `pdftotext` is available on PATH.
+pub fn is_pdftotext_available() -> bool {
+    find_pdftotext_on_path().is_some()
+}
+
+/// Narrow port for PDF text extraction (`GL-08`).
+pub trait PdfTextExtractor: Send + Sync {
+    fn is_available(&self) -> bool;
+    fn extract_text(&self, path: &Path) -> Result<String>;
+}
+
+/// Default adapter backed by the external `pdftotext` binary on `PATH`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ExternalPdfToText;
+
+impl PdfTextExtractor for ExternalPdfToText {
+    fn is_available(&self) -> bool {
+        is_pdftotext_available()
+    }
+
+    fn extract_text(&self, path: &Path) -> Result<String> {
+        extract_pdf_text(path)
+    }
+}
+
+/// How long `pdftotext` may run before glean gives up on the file.
 pub const PDFTOTEXT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `pdftotext` arguments for one file. `--` ends the options, so a file
@@ -34,10 +87,9 @@ pub fn pdftotext_args(path: &Path) -> Vec<OsString> {
 }
 
 /// Shell out to `pdftotext -layout -- <path> -` and return stdout as a String.
-/// The `-layout` flag preserves column alignment, which is essential for
-/// parsing fixed-width bank statement tables.
 pub fn extract_pdf_text(path: &Path) -> Result<String> {
-    let mut cmd = Command::new("pdftotext");
+    let program = find_pdftotext_on_path().unwrap_or_else(|| PathBuf::from("pdftotext"));
+    let mut cmd = Command::new(program);
     cmd.args(pdftotext_args(path));
     let output = run_with_timeout(cmd, PDFTOTEXT_TIMEOUT)?;
 
@@ -53,10 +105,8 @@ pub fn extract_pdf_text(path: &Path) -> Result<String> {
         .map_err(|e| GleanError::CsvError(format!("pdftotext output is not valid UTF-8: {}", e)))
 }
 
-/// Run `cmd` to completion, or kill it once `timeout` has passed.
-///
-/// Stdout and stderr are drained on their own threads, so a child that
-/// writes more than a pipe buffer cannot block on a full pipe while we wait.
+/// Run `cmd` to completion using a dedicated waiter thread + channel timeout
+/// (zero sleep-polling), killing the child immediately if `timeout` elapses.
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output> {
     let program = cmd.get_program().to_string_lossy().to_string();
     let mut child = cmd
@@ -81,33 +131,65 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output> {
     let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
 
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let res = child.wait();
+        let _ = tx.send(res);
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(status)) => {
+            let _ = waiter.join();
+            Ok(Output {
+                status,
+                stdout: out.join().unwrap_or_default(),
+                stderr: err.join().unwrap_or_default(),
+            })
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(GleanError::CsvError(format!(
+        Ok(Err(io_err)) => {
+            let _ = waiter.join();
+            Err(GleanError::IoError(io_err))
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            terminate_pid(pid);
+            let _ = waiter.join();
+            Err(GleanError::CsvError(format!(
                 "{program} timed out after {} seconds",
                 timeout.as_secs_f32()
-            )));
+            )))
         }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-
-    Ok(Output {
-        status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
-    })
+    }
 }
+
+#[cfg(unix)]
+fn terminate_pid(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_pid(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::time::Instant;
 
     #[test]
     fn is_pdf_path_detects_pdf_extension() {

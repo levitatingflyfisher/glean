@@ -1,30 +1,27 @@
 /**
- * Map an Amazon category label to an hledger account suggestion.
+ * Amazon category mapping helper (`GL-07`).
  *
- * Deliberately short — users can refine the mapping by editing glean.toml
- * categorization rules after a few imports. Unknown categories fall back
- * to `expenses:shopping:amazon`.
+ * Authoritative mappings live in `glean_core::amazon_categories` (including
+ * user overrides from `[import.amazon_categories]` in `glean.toml`) and are
+ * fetched via `api.getAmazonCategoryMap()`. This module caches the backend map
+ * and falls back to `expenses:shopping:amazon` when unmapped.
  */
-export const AMAZON_CATEGORY_TO_ACCOUNT: Record<string, string> = {
-  'Baby Products':              'expenses:baby',
-  'Health':                     'expenses:health',
-  'Grocery':                    'expenses:food:groceries',
-  'Kitchen':                    'expenses:household',
-  'Home':                       'expenses:household',
-  'Electronics':                'expenses:electronics',
-  'Books':                      'expenses:entertainment:books',
-  'Toys & Games':               'expenses:gifts',
-  'Office Products':            'expenses:office',
-  'Clothing':                   'expenses:clothing',
-  'Tools & Home Improvement':   'expenses:household:tools',
-};
-
 export const AMAZON_FALLBACK_ACCOUNT = 'expenses:shopping:amazon';
 
-/** Resolve a category label to an hledger account, falling back to
- *  `expenses:shopping:amazon` for anything we haven't mapped yet. */
-export function amazonCategoryToAccount(category: string): string {
-  return AMAZON_CATEGORY_TO_ACCOUNT[category] ?? AMAZON_FALLBACK_ACCOUNT;
+let cachedMap: Record<string, string> = {};
+
+/** Populate the client cache from `api.getAmazonCategoryMap()`. */
+export function setAmazonCategoryMap(map: Record<string, string>): void {
+  cachedMap = { ...map };
+}
+
+/** Resolve an Amazon category label using the backend-provided map (or an
+ *  explicit map override), falling back to `expenses:shopping:amazon`. */
+export function amazonCategoryToAccount(
+  category: string,
+  map: Record<string, string> = cachedMap,
+): string {
+  return map[category.trim()] ?? AMAZON_FALLBACK_ACCOUNT;
 }
 
 /** Identifies payees that look like Amazon charges on a CC / bank statement. */

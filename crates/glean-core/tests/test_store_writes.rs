@@ -330,7 +330,7 @@ fn every_mutation_leaves_the_store_fresh() {
 
     store
         .update_config(&glean_core::store::ConfigPatch {
-            tithing_rate: Some(0.12),
+            tithing_rate: Some(dec!(0.12)),
             ..Default::default()
         })
         .unwrap();
