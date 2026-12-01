@@ -82,36 +82,82 @@
     } = options;
 
     // ── Phase 1: walk order-list pages ────────────────────────────────────
-    emitProgress('list', 0, 0, 'Fetching page 1…');
+    emitProgress('list', 0, 0, 'Reading page 1…');
     const orders = [];
     const seenKeys = new Set();
+    const curUrl = new URL(location.href);
     const baseUrl = new URL(location.href);
-    if (yearFilter) baseUrl.searchParams.set('orderFilter', `year-${yearFilter}`);
+    if (/^\/your-orders\/?$/i.test(baseUrl.pathname)) {
+      baseUrl.pathname = '/your-orders/orders';
+    }
+    if (yearFilter) {
+      baseUrl.searchParams.set('timeFilter', `year-${yearFilter}`);
+      baseUrl.searchParams.set('orderFilter', `year-${yearFilter}`);
+    }
+
+    const curFilter =
+      curUrl.searchParams.get('timeFilter') ||
+      curUrl.searchParams.get('orderFilter') ||
+      '';
+    const curMatchesFilter = !yearFilter || curFilter === `year-${yearFilter}`;
+    const curStartIndex = parseInt(curUrl.searchParams.get('startIndex') || '0', 10) || 0;
 
     let page = 0;
-    let startIndex = 0;
+    let startIndex = curMatchesFilter ? curStartIndex : 0;
+    let nextPageUrl = null;
+    let lastDiag = null;
+
     while (page < maxPages) {
       if (signal.aborted) throw new Error('Cancelled by user');
-      baseUrl.searchParams.set('startIndex', String(startIndex));
-      const resp = await fetch(baseUrl.toString(), { credentials: 'include', signal });
-      if (!resp.ok) throw new Error(`page ${page + 1}: HTTP ${resp.status}`);
-      const html = await resp.text();
-      const doc = new DOMParser().parseFromString(html, 'text/html');
-      const pageOrders = Scraper.scrapeOrdersFromDocument(doc);
 
-      // Stop when no new orders on this page (end of pagination).
+      let doc;
+      let pageUrl;
+      if (page === 0 && curMatchesFilter) {
+        // Use the live rendered document directly for page 1 so we never miss
+        // client-rendered cards or get tripped by redirect URLs.
+        doc = document;
+        pageUrl = location.href;
+      } else {
+        if (nextPageUrl) {
+          pageUrl = nextPageUrl;
+        } else {
+          const u = new URL(baseUrl.toString());
+          u.searchParams.set('startIndex', String(startIndex));
+          pageUrl = u.toString();
+        }
+        const resp = await fetch(pageUrl, { credentials: 'include', signal });
+        if (!resp.ok) throw new Error(`page ${page + 1}: HTTP ${resp.status}`);
+        const html = await resp.text();
+        doc = new DOMParser().parseFromString(html, 'text/html');
+      }
+
+      const pageOrders = Scraper.scrapeOrdersFromDocument(doc);
+      if (page === 0) lastDiag = Scraper.diagnoseDocument(doc);
+
       const fresh = pageOrders.filter(o => !seenKeys.has(o.orderId));
       if (fresh.length === 0) break;
       fresh.forEach(o => seenKeys.add(o.orderId));
       orders.push(...fresh);
 
       page += 1;
-      startIndex += 10;
       emitProgress('list', page, page, `Found ${orders.length} orders so far`);
+
+      nextPageUrl = Scraper.findNextPageUrl(doc, pageUrl);
+      if (!nextPageUrl) {
+        // Stop cleanly if Amazon explicitly shows no Next button on this page.
+        const hasPagination = !!doc.querySelector('ul.a-pagination');
+        if (hasPagination) break;
+        startIndex += 10;
+      }
       await Enricher.sleep(pageDelayMs);
     }
 
-    if (orders.length === 0) throw new Error('No orders found. Check the page DOM in DevTools.');
+    if (orders.length === 0) {
+      const diag = lastDiag
+        ? ` (cards=${lastDiag.cards}, orderIds=${lastDiag.orderIds}, productLinks=${lastDiag.productLinks})`
+        : '';
+      throw new Error(`No orders found on ${location.pathname}${diag}. Check the page DOM in DevTools.`);
+    }
 
     // ── Phase 2: enrich with order-details (optional) ─────────────────────
     if (enrichOrderDetails) {
