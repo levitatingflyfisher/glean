@@ -57,13 +57,15 @@
     return false;
   });
 
-  // Progress relay — forward progress events to the popup.
+  // Progress relay — updates both the in-page panel directly and any popup.
+  let localProgressHandler = null;
   function emitProgress(stage, current, total, detail) {
+    const progress = { stage, current, total, detail: detail || '' };
+    if (localProgressHandler) {
+      try { localProgressHandler(progress); } catch (_) {}
+    }
     try {
-      ext.runtime.sendMessage({
-        action: 'progress',
-        progress: { stage, current, total, detail: detail || '' }
-      });
+      ext.runtime.sendMessage({ action: 'progress', progress });
     } catch (_) { /* popup may have closed */ }
   }
 
@@ -140,14 +142,22 @@
       orders.push(...fresh);
 
       page += 1;
-      emitProgress('list', page, page, `Found ${orders.length} orders so far`);
+      emitProgress('list', page, page, `Page ${page}: ${orders.length} orders so far`);
 
-      nextPageUrl = Scraper.findNextPageUrl(doc, pageUrl);
-      if (!nextPageUrl) {
-        // Stop cleanly if Amazon explicitly shows no Next button on this page.
-        const hasPagination = !!doc.querySelector('ul.a-pagination');
-        if (hasPagination) break;
-        startIndex += 10;
+      nextPageUrl = Scraper.findNextPageUrl(doc, pageUrl, startIndex);
+      if (nextPageUrl) {
+        try {
+          const parsedNext = new URL(nextPageUrl);
+          const nextIdx = parseInt(parsedNext.searchParams.get('startIndex') || '', 10);
+          startIndex = Number.isFinite(nextIdx) ? nextIdx : startIndex + 10;
+        } catch {
+          startIndex += 10;
+        }
+      } else {
+        if (Scraper.isLastPageExplicit(doc)) break;
+        // Probe next startIndex even when pagination markup differs; terminates
+        // cleanly as soon as Amazon returns no fresh orders.
+        startIndex += Math.max(pageOrders.length, 10);
       }
       await Enricher.sleep(pageDelayMs);
     }
@@ -227,7 +237,7 @@
     }
 
     emitProgress('done', orders.length, orders.length, `${orders.length} orders, ${downloads.join(', ')}`);
-    return { orders: orders.length, items: orders.reduce((n, o) => n + o.items.length, 0), downloads };
+    return { orders: orders.length, pages: page, items: orders.reduce((n, o) => n + o.items.length, 0), downloads };
   }
 
   function downloadFile(name, content, type) {
@@ -410,10 +420,8 @@
       refreshCacheStats();
     });
 
-    // Progress bridge — also listen for the runtime messages our own runExport emits.
-    ext.runtime.onMessage.addListener((msg) => {
-      if (msg?.action !== 'progress') return;
-      const p = msg.progress;
+    // Progress bridge — direct in-process callback + runtime listener.
+    function renderProgress(p) {
       $('#progress').style.display = 'block';
       $('#result').style.display   = 'none';
       $('#error').style.display    = 'none';
@@ -428,6 +436,11 @@
       $('#detail').textContent = p.detail || '';
       if (p.total > 0) $('#bar-fill').style.width = `${Math.min(100, (p.current / p.total) * 100)}%`;
       else if (p.stage === 'done') $('#bar-fill').style.width = '100%';
+    }
+    localProgressHandler = renderProgress;
+    ext.runtime.onMessage.addListener((msg) => {
+      if (msg?.action !== 'progress') return;
+      renderProgress(msg.progress);
     });
 
     // Export
@@ -456,7 +469,7 @@
         $('#progress').style.display = 'none';
         $('#result').style.display = 'block';
         $('#result').textContent =
-          `Exported ${result.orders} orders (${result.items} items) as ${result.downloads.join(', ')}.`;
+          `Exported ${result.orders} orders across ${result.pages || 1} page(s) (${result.items} items) as ${result.downloads.join(', ')}.`;
       } catch (e) {
         $('#progress').style.display = 'none';
         $('#error').style.display = 'block';

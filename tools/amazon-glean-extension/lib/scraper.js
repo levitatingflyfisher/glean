@@ -179,16 +179,50 @@
     return out;
   };
 
-  Scraper.findNextPageUrl = function (doc, baseHref) {
-    const nextA = doc.querySelector('ul.a-pagination li.a-last:not(.a-disabled) a, a[aria-label="Next page"]');
-    if (!nextA) return null;
-    const raw = hrefOf(nextA);
-    if (!raw || raw.startsWith('javascript:')) return null;
-    try {
-      return new URL(raw, baseHref || 'https://www.amazon.com/').toString();
-    } catch {
-      return null;
+  Scraper.findNextPageUrl = function (doc, baseHref, currentStartIndex) {
+    const base = baseHref || 'https://www.amazon.com/your-orders/orders';
+    const curIdx = Number.isFinite(currentStartIndex) ? currentStartIndex : 0;
+
+    // 1. Explicit enabled "Next" button/link.
+    const explicit = doc.querySelector(
+      'ul.a-pagination li.a-last:not(.a-disabled) a, a[aria-label*="Next" i], [data-testid*="pagination-next" i] a'
+    );
+    if (explicit) {
+      const raw = hrefOf(explicit);
+      if (raw && !raw.startsWith('javascript:')) {
+        try { return new URL(raw, base).toString(); } catch {}
+      }
     }
+
+    // 2. Any link inside pagination whose text starts with "Next".
+    for (const a of doc.querySelectorAll('ul.a-pagination a, nav[aria-label*="pagination" i] a, .a-pagination a')) {
+      const t = cardText(a).trim();
+      const raw = hrefOf(a);
+      if (/^next\b/i.test(t) && raw && !raw.startsWith('javascript:')) {
+        try { return new URL(raw, base).toString(); } catch {}
+      }
+    }
+
+    // 3. Numbered pagination links: pick the smallest startIndex > curIdx.
+    let bestIdx = Infinity;
+    let bestUrl = null;
+    for (const a of doc.querySelectorAll('a[href*="startIndex="]')) {
+      const raw = hrefOf(a);
+      if (!raw || raw.startsWith('javascript:')) continue;
+      try {
+        const u = new URL(raw, base);
+        const idx = parseInt(u.searchParams.get('startIndex') || '', 10);
+        if (Number.isFinite(idx) && idx > curIdx && idx < bestIdx) {
+          bestIdx = idx;
+          bestUrl = u.toString();
+        }
+      } catch {}
+    }
+    return bestUrl;
+  };
+
+  Scraper.isLastPageExplicit = function (doc) {
+    return !!doc.querySelector('ul.a-pagination li.a-last.a-disabled');
   };
 
   Scraper.scrapeOrdersFromDocument = function (doc) {
