@@ -103,10 +103,16 @@
       '';
     const curMatchesFilter = !yearFilter || curFilter === `year-${yearFilter}`;
     const curStartIndex = parseInt(curUrl.searchParams.get('startIndex') || '0', 10) || 0;
+    const curPageParam = parseInt(curUrl.searchParams.get('page') || '1', 10) || 1;
+    // Modern /your-orders/orders uses ?page=N; legacy /gp/your-account/order-history uses ?startIndex=N.
+    let usePageParam =
+      curUrl.searchParams.has('page') || /^\/your-orders\/orders/i.test(baseUrl.pathname);
 
     let page = 0;
     let startIndex = curMatchesFilter ? curStartIndex : 0;
+    let pageNum = curMatchesFilter ? curPageParam : 1;
     let nextPageUrl = null;
+    let triedAltPagination = false;
     let lastDiag = null;
 
     while (page < maxPages) {
@@ -124,7 +130,13 @@
           pageUrl = nextPageUrl;
         } else {
           const u = new URL(baseUrl.toString());
-          u.searchParams.set('startIndex', String(startIndex));
+          if (usePageParam) {
+            u.searchParams.delete('startIndex');
+            u.searchParams.set('page', String(pageNum));
+          } else {
+            u.searchParams.delete('page');
+            u.searchParams.set('startIndex', String(startIndex));
+          }
           pageUrl = u.toString();
         }
         const resp = await fetch(pageUrl, { credentials: 'include', signal });
@@ -137,27 +149,48 @@
       if (page === 0) lastDiag = Scraper.diagnoseDocument(doc);
 
       const fresh = pageOrders.filter(o => !seenKeys.has(o.orderId));
-      if (fresh.length === 0) break;
+      if (fresh.length === 0) {
+        // If page 2 returned duplicates (meaning Amazon ignored ?page= vs ?startIndex=),
+        // try the alternate pagination parameter once before stopping.
+        if (page === 1 && !nextPageUrl && !triedAltPagination) {
+          triedAltPagination = true;
+          usePageParam = !usePageParam;
+          if (usePageParam) pageNum = 2;
+          else startIndex = Math.max(orders.length, 10);
+          continue;
+        }
+        break;
+      }
       fresh.forEach(o => seenKeys.add(o.orderId));
       orders.push(...fresh);
 
       page += 1;
       emitProgress('list', page, page, `Page ${page}: ${orders.length} orders so far`);
 
-      nextPageUrl = Scraper.findNextPageUrl(doc, pageUrl, startIndex);
+      nextPageUrl = Scraper.findNextPageUrl(doc, pageUrl, startIndex, pageNum);
       if (nextPageUrl) {
         try {
           const parsedNext = new URL(nextPageUrl);
-          const nextIdx = parseInt(parsedNext.searchParams.get('startIndex') || '', 10);
-          startIndex = Number.isFinite(nextIdx) ? nextIdx : startIndex + 10;
+          if (parsedNext.searchParams.has('page')) {
+            usePageParam = true;
+            const np = parseInt(parsedNext.searchParams.get('page') || '', 10);
+            pageNum = Number.isFinite(np) ? np : pageNum + 1;
+          } else if (parsedNext.searchParams.has('startIndex')) {
+            usePageParam = false;
+            const ni = parseInt(parsedNext.searchParams.get('startIndex') || '', 10);
+            startIndex = Number.isFinite(ni) ? ni : startIndex + 10;
+          }
         } catch {
+          pageNum += 1;
           startIndex += 10;
         }
       } else {
         if (Scraper.isLastPageExplicit(doc)) break;
-        // Probe next startIndex even when pagination markup differs; terminates
-        // cleanly as soon as Amazon returns no fresh orders.
-        startIndex += Math.max(pageOrders.length, 10);
+        if (usePageParam) {
+          pageNum += 1;
+        } else {
+          startIndex += Math.max(pageOrders.length, 10);
+        }
       }
       await Enricher.sleep(pageDelayMs);
     }

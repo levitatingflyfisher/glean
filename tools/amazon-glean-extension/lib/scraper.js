@@ -130,7 +130,12 @@
     else if (shippedMatch)   { status = 'Shipped';   shipmentDate = Scraper.formatDate(shippedMatch[1]); }
 
     const items = Scraper.scrapeItems(card);
-    if (items.length === 0) return null;
+    if (items.length === 0) {
+      // Keep orders that have a valid orderId + date/total (e.g. Fresh,
+      // Whole Foods, digital subscriptions) rather than dropping the card.
+      if (!total && !orderDate) return null;
+      items.push({ title: `Amazon Order ${orderId}`, asin: null });
+    }
 
     return {
       orderId,
@@ -144,21 +149,27 @@
 
   Scraper.scrapeItems = function (card) {
     const anchors = card.querySelectorAll(
-      '.yohtmlc-product-title a, a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/gp/aw/d/"], a[href*="/gp/r.html"], a[href*="/gp/digital/"]'
+      '.yohtmlc-product-title a, .yohtmlc-item a, a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/gp/aw/d/"], a[href*="/gp/r.html"], a[href*="/gp/digital/"], a.a-link-normal'
     );
     const out = [];
     const seen = new Set();
+    const IGNORE_TITLE_RE =
+      /^(view|track|return|reorder|buy it again|share gift|leave seller|write|see|get|view your|order details|problem with order|archive order|ask product|invoice|printable|hide order|replace|cancel|feedback|delivery|package|subscribe|manage|digital|seller|help|more|\$\d|order\s*#|\d{3}-\d{7}-\d{7})/i;
     for (const a of anchors) {
-      const title = cardText(a).replace(/\s+/g, ' ').trim();
-      if (!title || title.length < 3) continue;
-      if (/^(view|track|return|reorder|buy it again|share gift|leave seller|write|see|get|view your|order details|problem with order|archive order|ask product|invoice|printable)/i.test(title)) continue;
-
       const href = hrefOf(a);
+      if (/order-details|invoice|contact|feedback|ship-track|returns|order-history|your-orders/i.test(href)) continue;
+      const title = cardText(a).replace(/\s+/g, ' ').trim();
+      if (!title || title.length < 4) continue;
+      if (IGNORE_TITLE_RE.test(title)) continue;
+
       const asinMatch =
         href.match(/\/dp\/([A-Z0-9]{10})/i) ||
         href.match(/\/product\/([A-Z0-9]{10})/i) ||
         href.match(/\/gp\/aw\/d\/([A-Z0-9]{10})/i);
       const asin = asinMatch ? asinMatch[1].toUpperCase() : null;
+      // Only accept generic a.a-link-normal if it has an ASIN or lives inside a product title/item container.
+      if (!asin && !a.closest('.yohtmlc-product-title, .yohtmlc-item, [data-component="itemTitle"]')) continue;
+
       const key = asin || title.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
@@ -179,13 +190,14 @@
     return out;
   };
 
-  Scraper.findNextPageUrl = function (doc, baseHref, currentStartIndex) {
+  Scraper.findNextPageUrl = function (doc, baseHref, currentStartIndex, currentPageNum) {
     const base = baseHref || 'https://www.amazon.com/your-orders/orders';
     const curIdx = Number.isFinite(currentStartIndex) ? currentStartIndex : 0;
+    const curPage = Number.isFinite(currentPageNum) ? currentPageNum : 1;
 
     // 1. Explicit enabled "Next" button/link.
     const explicit = doc.querySelector(
-      'ul.a-pagination li.a-last:not(.a-disabled) a, a[aria-label*="Next" i], [data-testid*="pagination-next" i] a'
+      'ul.a-pagination li.a-last:not(.a-disabled) a, a[aria-label*="Next" i], [data-testid*="pagination-next" i] a, a[rel="next"]'
     );
     if (explicit) {
       const raw = hrefOf(explicit);
@@ -195,7 +207,7 @@
     }
 
     // 2. Any link inside pagination whose text starts with "Next".
-    for (const a of doc.querySelectorAll('ul.a-pagination a, nav[aria-label*="pagination" i] a, .a-pagination a')) {
+    for (const a of doc.querySelectorAll('ul.a-pagination a, nav[aria-label*="pagination" i] a, .a-pagination a, [class*="pagination" i] a')) {
       const t = cardText(a).trim();
       const raw = hrefOf(a);
       if (/^next\b/i.test(t) && raw && !raw.startsWith('javascript:')) {
@@ -203,7 +215,24 @@
       }
     }
 
-    // 3. Numbered pagination links: pick the smallest startIndex > curIdx.
+    // 3. Modern ?page=N pagination links: pick smallest page > curPage.
+    let bestPage = Infinity;
+    let bestPageUrl = null;
+    for (const a of doc.querySelectorAll('a[href*="page="]')) {
+      const raw = hrefOf(a);
+      if (!raw || raw.startsWith('javascript:')) continue;
+      try {
+        const u = new URL(raw, base);
+        const p = parseInt(u.searchParams.get('page') || '', 10);
+        if (Number.isFinite(p) && p > curPage && p < bestPage) {
+          bestPage = p;
+          bestPageUrl = u.toString();
+        }
+      } catch {}
+    }
+    if (bestPageUrl) return bestPageUrl;
+
+    // 4. Legacy ?startIndex=N pagination links: pick smallest startIndex > curIdx.
     let bestIdx = Infinity;
     let bestUrl = null;
     for (const a of doc.querySelectorAll('a[href*="startIndex="]')) {
