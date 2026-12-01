@@ -2629,3 +2629,250 @@ fn a_later_download_with_the_same_file_name_is_not_swallowed_by_voided_rows() {
     assert_eq!(preview2.new_transactions.len(), 3, "new rows on the same lines are still new");
     assert!(preview2.duplicates.iter().all(|d| !d.voided));
 }
+
+// ── statement archiving safety (same-file truncation and collision guard) ──
+
+fn setup_paystub_dir() -> (tempfile::TempDir, std::path::PathBuf, String) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("glean.toml"),
+        "[tithing]\nbase_accounts = [\"income:salary\"]\nexclude_accounts = []\nrate = 0.10\n\
+         [paystub]\nperson = \"sam\"\ndeposit_account = \"assets:checking:main\"\n",
+    )
+    .unwrap();
+    fs::copy("tests/sample/accounts.journal", data_dir.join("accounts.journal")).unwrap();
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sample/import/paystub_rippling_v1_2025.txt"),
+    )
+    .unwrap();
+    (tmp, data_dir, text)
+}
+
+#[test]
+fn copy_statement_same_path_preserves_csv_and_paystub_pdf_bytes() {
+    // (a) CSV already at its exact archive path
+    let (tmp, sample_csv) = setup_import_dir();
+    let data_dir = tmp.path().join("data");
+    let statements_dir = tmp.path().join("statements");
+    fs::create_dir_all(&statements_dir).unwrap();
+    let csv_bytes = fs::read(&sample_csv).unwrap();
+    assert!(!csv_bytes.is_empty());
+
+    let mut store = GleanStore::from_dir(&data_dir).unwrap();
+    let probe = store.import_preview(&sample_csv).unwrap();
+    let dest = probe.statement_dest.clone().unwrap();
+    fs::write(&dest, &csv_bytes).unwrap();
+
+    let preview = store.import_preview(&dest).unwrap();
+    assert_eq!(preview.statement_dest.as_deref(), Some(dest.as_path()));
+    let result = store.import_commit(&preview).unwrap();
+    assert!(result.imported_count > 0);
+    assert_eq!(
+        fs::read(&dest).unwrap(),
+        csv_bytes,
+        "importing a CSV already at statement_dest must never truncate or alter it"
+    );
+
+    // (a) Paystub PDF already at its exact archive path
+    let (tmp_pdf, pdf_data_dir, stub_text) = setup_paystub_dir();
+    let pdf_statements = tmp_pdf.path().join("statements");
+    fs::create_dir_all(&pdf_statements).unwrap();
+    let pdf_bytes = b"%PDF-2.0\n% synthetic paystub fixture bytes\n%%EOF\n".to_vec();
+    let pdf_dest = pdf_statements.join("20250926-paystub.pdf");
+    fs::write(&pdf_dest, &pdf_bytes).unwrap();
+
+    let mut pdf_store = GleanStore::from_dir(&pdf_data_dir).unwrap();
+    let pdf_preview = pdf_store.import_preview_pdf_text(&stub_text, &pdf_dest).unwrap();
+    assert_eq!(pdf_preview.statement_dest.as_deref(), Some(pdf_dest.as_path()));
+    let pdf_result = pdf_store.import_commit(&pdf_preview).unwrap();
+    assert_eq!(pdf_result.imported_count, 1);
+    assert_eq!(
+        fs::read(&pdf_dest).unwrap(),
+        pdf_bytes,
+        "importing a paystub PDF already at statement_dest must never truncate it to 0 bytes"
+    );
+}
+
+#[test]
+fn copy_statement_relative_path_preserves_source_bytes() {
+    // (b) Relative path with `..` (e.g. `<data>/../statements/20250926-paystub.pdf`)
+    let (tmp, data_dir, stub_text) = setup_paystub_dir();
+    let statements_dir = tmp.path().join("statements");
+    fs::create_dir_all(&statements_dir).unwrap();
+    let pdf_bytes = b"%PDF-2.0\n% synthetic relative paystub bytes\n%%EOF\n".to_vec();
+    let real_pdf = statements_dir.join("20250926-paystub.pdf");
+    fs::write(&real_pdf, &pdf_bytes).unwrap();
+    let rel_pdf = data_dir.join("../statements/20250926-paystub.pdf");
+
+    let mut store = GleanStore::from_dir(&data_dir).unwrap();
+    let preview = store.import_preview_pdf_text(&stub_text, &rel_pdf).unwrap();
+    let result = store.import_commit(&preview).unwrap();
+    assert_eq!(result.imported_count, 1);
+    assert_eq!(
+        fs::read(&real_pdf).unwrap(),
+        pdf_bytes,
+        "importing via relative ../statements/ path must not truncate source PDF"
+    );
+
+    // Also verify CSV via relative path
+    let (tmp_csv, sample_csv) = setup_import_dir();
+    let csv_data_dir = tmp_csv.path().join("data");
+    let csv_statements = tmp_csv.path().join("statements");
+    fs::create_dir_all(&csv_statements).unwrap();
+    let csv_bytes = fs::read(&sample_csv).unwrap();
+    let mut csv_store = GleanStore::from_dir(&csv_data_dir).unwrap();
+    let probe = csv_store.import_preview(&sample_csv).unwrap();
+    let dest = probe.statement_dest.clone().unwrap();
+    let fname = dest.file_name().unwrap().to_os_string();
+    fs::write(&dest, &csv_bytes).unwrap();
+    let rel_csv = csv_data_dir.join("..").join("statements").join(fname);
+
+    let preview = csv_store.import_preview(&rel_csv).unwrap();
+    let result = csv_store.import_commit(&preview).unwrap();
+    assert!(result.imported_count > 0);
+    assert_eq!(fs::read(&dest).unwrap(), csv_bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_statement_symlink_and_hardlink_preserve_source_bytes() {
+    use std::os::unix::fs::symlink;
+
+    // (c) Symlink: src is a symlink pointing to dest
+    let (tmp, data_dir, stub_text) = setup_paystub_dir();
+    let statements_dir = tmp.path().join("statements");
+    fs::create_dir_all(&statements_dir).unwrap();
+    let pdf_bytes = b"%PDF-2.0\n% synthetic symlink paystub bytes\n%%EOF\n".to_vec();
+    let dest_pdf = statements_dir.join("20250926-paystub.pdf");
+    fs::write(&dest_pdf, &pdf_bytes).unwrap();
+    let link_pdf = tmp.path().join("inbox-link.pdf");
+    symlink(&dest_pdf, &link_pdf).unwrap();
+
+    let mut store = GleanStore::from_dir(&data_dir).unwrap();
+    let preview = store.import_preview_pdf_text(&stub_text, &link_pdf).unwrap();
+    let result = store.import_commit(&preview).unwrap();
+    assert_eq!(result.imported_count, 1);
+    assert_eq!(
+        fs::read(&dest_pdf).unwrap(),
+        pdf_bytes,
+        "importing via symlink pointing to statement_dest must preserve bytes"
+    );
+
+    // (c2) Symlink in the opposite direction: dest is a symlink pointing to src
+    let (tmp_rev, rev_data_dir, stub_text_rev) = setup_paystub_dir();
+    let rev_statements = tmp_rev.path().join("statements");
+    fs::create_dir_all(&rev_statements).unwrap();
+    let rev_bytes = b"%PDF-2.0\n% synthetic reverse symlink paystub bytes\n%%EOF\n".to_vec();
+    let rev_src = tmp_rev.path().join("real-src.pdf");
+    let rev_dest_link = rev_statements.join("20250926-paystub.pdf");
+    fs::write(&rev_src, &rev_bytes).unwrap();
+    symlink(&rev_src, &rev_dest_link).unwrap();
+
+    let mut rev_store = GleanStore::from_dir(&rev_data_dir).unwrap();
+    let rev_preview = rev_store.import_preview_pdf_text(&stub_text_rev, &rev_src).unwrap();
+    let rev_result = rev_store.import_commit(&rev_preview).unwrap();
+    assert_eq!(rev_result.imported_count, 1);
+    assert_eq!(
+        fs::read(&rev_src).unwrap(),
+        rev_bytes,
+        "importing when statement_dest is a symlink to src must preserve source bytes"
+    );
+
+    // (d) Hard link: src and dest share the same inode
+    let (tmp_hl, hl_data_dir, stub_text_hl) = setup_paystub_dir();
+    let hl_statements = tmp_hl.path().join("statements");
+    fs::create_dir_all(&hl_statements).unwrap();
+    let hl_bytes = b"%PDF-2.0\n% synthetic hardlink paystub bytes\n%%EOF\n".to_vec();
+    let hl_src = tmp_hl.path().join("hardlink-src.pdf");
+    let hl_dest = hl_statements.join("20250926-paystub.pdf");
+    fs::write(&hl_src, &hl_bytes).unwrap();
+    fs::hard_link(&hl_src, &hl_dest).unwrap();
+
+    let mut hl_store = GleanStore::from_dir(&hl_data_dir).unwrap();
+    let hl_preview = hl_store.import_preview_pdf_text(&stub_text_hl, &hl_src).unwrap();
+    let hl_result = hl_store.import_commit(&hl_preview).unwrap();
+    assert_eq!(hl_result.imported_count, 1);
+    assert_eq!(
+        fs::read(&hl_src).unwrap(),
+        hl_bytes,
+        "importing a hard link to statement_dest must preserve source bytes"
+    );
+    assert_eq!(fs::read(&hl_dest).unwrap(), hl_bytes);
+}
+
+#[test]
+fn copy_statement_existing_dest_identical_and_different_bytes() {
+    // (e) Existing dest with identical bytes (distinct file): skips without clobbering
+    let (tmp_eq, eq_data_dir, stub_text_eq) = setup_paystub_dir();
+    let eq_statements = tmp_eq.path().join("statements");
+    fs::create_dir_all(&eq_statements).unwrap();
+    let eq_bytes = b"%PDF-2.0\n% identical archived bytes\n%%EOF\n".to_vec();
+    let eq_src = tmp_eq.path().join("download-paystub.pdf");
+    let eq_dest = eq_statements.join("20250926-paystub.pdf");
+    fs::write(&eq_src, &eq_bytes).unwrap();
+    fs::write(&eq_dest, &eq_bytes).unwrap();
+
+    let mut eq_store = GleanStore::from_dir(&eq_data_dir).unwrap();
+    let eq_preview = eq_store.import_preview_pdf_text(&stub_text_eq, &eq_src).unwrap();
+    let eq_result = eq_store.import_commit(&eq_preview).unwrap();
+    assert_eq!(eq_result.statement_path.as_deref(), Some(eq_dest.as_path()));
+    assert_eq!(fs::read(&eq_src).unwrap(), eq_bytes);
+    assert_eq!(fs::read(&eq_dest).unwrap(), eq_bytes);
+    assert!(
+        !eq_statements.join("20250926-paystub-2.pdf").exists(),
+        "identical archived file should be skipped without creating a -2 duplicate"
+    );
+
+    // (f) Existing dest with DIFFERENT bytes (PDF): never clobbers dest, writes -2.pdf
+    let (tmp_diff, diff_data_dir, stub_text_diff) = setup_paystub_dir();
+    let diff_statements = tmp_diff.path().join("statements");
+    fs::create_dir_all(&diff_statements).unwrap();
+    let existing_bytes = b"%PDF-2.0\n% earlier archived statement bytes\n%%EOF\n".to_vec();
+    let new_bytes = b"%PDF-2.0\n% newly imported statement bytes\n%%EOF\n".to_vec();
+    let diff_src = tmp_diff.path().join("new-paystub.pdf");
+    let diff_dest = diff_statements.join("20250926-paystub.pdf");
+    fs::write(&diff_dest, &existing_bytes).unwrap();
+    fs::write(&diff_src, &new_bytes).unwrap();
+
+    let mut diff_store = GleanStore::from_dir(&diff_data_dir).unwrap();
+    let diff_preview = diff_store.import_preview_pdf_text(&stub_text_diff, &diff_src).unwrap();
+    let diff_result = diff_store.import_commit(&diff_preview).unwrap();
+    let expected_suffixed = diff_statements.join("20250926-paystub-2.pdf");
+    assert_eq!(
+        diff_result.statement_path.as_deref(),
+        Some(expected_suffixed.as_path()),
+        "existing dest with different bytes must save to a non-colliding suffixed filename"
+    );
+    assert_eq!(
+        fs::read(&diff_dest).unwrap(),
+        existing_bytes,
+        "pre-existing archived statement must never be overwritten"
+    );
+    assert_eq!(fs::read(&diff_src).unwrap(), new_bytes);
+    assert_eq!(fs::read(&expected_suffixed).unwrap(), new_bytes);
+
+    // (f) Also verify CSV collision with existing dest and -2 already taken -> -3.csv
+    let (tmp_csv, sample_csv) = setup_import_dir();
+    let csv_data_dir = tmp_csv.path().join("data");
+    let csv_statements = tmp_csv.path().join("statements");
+    fs::create_dir_all(&csv_statements).unwrap();
+    let csv_bytes = fs::read(&sample_csv).unwrap();
+    let mut csv_store = GleanStore::from_dir(&csv_data_dir).unwrap();
+    let probe = csv_store.import_preview(&sample_csv).unwrap();
+    let base_dest = probe.statement_dest.clone().unwrap();
+    let stem = base_dest.file_stem().unwrap().to_string_lossy().to_string();
+    let ext = base_dest.extension().unwrap().to_string_lossy().to_string();
+    let slot_2 = csv_statements.join(format!("{stem}-2.{ext}"));
+    let slot_3 = csv_statements.join(format!("{stem}-3.{ext}"));
+    fs::write(&base_dest, b"earlier csv v1\n").unwrap();
+    fs::write(&slot_2, b"earlier csv v2\n").unwrap();
+
+    let res = csv_store.import_commit(&probe).unwrap();
+    assert_eq!(res.statement_path.as_deref(), Some(slot_3.as_path()));
+    assert_eq!(fs::read(&base_dest).unwrap(), b"earlier csv v1\n");
+    assert_eq!(fs::read(&slot_2).unwrap(), b"earlier csv v2\n");
+    assert_eq!(fs::read(&slot_3).unwrap(), csv_bytes);
+    assert_eq!(fs::read(&sample_csv).unwrap(), csv_bytes);
+}

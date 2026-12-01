@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import * as api from '../api';
-import { tagValidationError } from '../helpers';
 import { useUndo, LocusUndo } from '../undo';
 
 /**
@@ -35,7 +34,7 @@ export function SavedTags({ tags, onRemove, disabled = false }: {
   );
 }
 
-interface Notice { text: string; undoId?: string | null }
+interface Notice { text: string; undoId?: string | null; isError?: boolean }
 
 /** Add and remove tags on a transaction, keeping one notice with an Undo for
  *  the last edit. Both go through the core (`add_tags_many` / `remove_tags`:
@@ -60,7 +59,7 @@ export function useTagEdits(reload: () => void) {
       }
       reload();
     } catch (e) {
-      setNotice({ text: `Could not remove ${tag}: ${String(e)}` });
+      setNotice({ text: `Could not remove ${tag}: ${String(e)}`, isError: true });
     }
   }
 
@@ -84,13 +83,13 @@ export function useTagEdits(reload: () => void) {
       reload();
       return true;
     } catch (e) {
-      setNotice({ text: `Could not add ${tag}: ${String(e)}` });
+      setNotice({ text: `Could not add ${tag}: ${String(e)}`, isError: true });
       return false;
     }
   }
 
   const view = notice && (
-    <div className="alert" role="status" data-testid="tag-notice"
+    <div className="alert" role={notice.isError ? 'alert' : 'status'} data-testid="tag-notice"
          style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: '0.8rem' }}>
       <span>{notice.text}</span>
       <LocusUndo id={notice.undoId}
@@ -110,9 +109,8 @@ export const useTagRemoval = useTagEdits;
 
 /**
  * "+ tag" on a row: a small input with autocomplete (`listId` names a
- * `<datalist>` of tags in use) that validates `key:value` before any write,
- * with the same fix-it hint as the scope bar. Works on any transaction,
- * reviewed or not.
+ * `<datalist>` of tags in use); tag validation is owned by the Rust core and
+ * surfaced on rejection. Works on any transaction, reviewed or not.
  */
 export function AddTagButton({ payee, listId, onAdd, disabled = false, startOpen = false, onClose }: {
   payee: string;
@@ -132,8 +130,6 @@ export function AddTagButton({ payee, listId, onAdd, disabled = false, startOpen
   async function submit() {
     const t = value.trim();
     if (!t) { setOpen(false); return; }
-    const err = tagValidationError(t);
-    if (err) { setError(`${err} — a tag is key:value with no spaces, e.g. trip:alps`); return; }
     setError(null);
     if (await onAdd(t)) { setValue(''); setOpen(false); }
   }

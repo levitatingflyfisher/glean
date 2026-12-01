@@ -41,7 +41,6 @@
         "https://www.amazon.com/gp/css/order-history*"
       ],
       "js": [
-        "lib/categories.js",
         "lib/scraper.js",
         "lib/enricher.js",
         "lib/csv.js",

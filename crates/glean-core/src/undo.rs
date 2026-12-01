@@ -63,7 +63,7 @@ pub const UNDO_DIR: &str = ".glean/undo";
 /// from a newer glean is refused rather than rewritten.
 const LOG_VERSION: u32 = 1;
 /// Default storage budget for the history, in MiB.
-pub const DEFAULT_BUDGET_MB: u64 = 50;
+pub use crate::validation::DEFAULT_UNDO_BUDGET_MB as DEFAULT_BUDGET_MB;
 
 /// What one file looked like before and after one operation. `None` means the
 /// file did not exist on that side (created, or deleted, by the operation).

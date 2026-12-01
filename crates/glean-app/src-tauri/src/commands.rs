@@ -1,7 +1,10 @@
-use crate::{dto::*, state::AppState};
+use crate::{
+    dto::*,
+    state::{AppState, Capability},
+};
 use glean_core::store::{
     AccountBalanceView, CategorizationRule, ConfigPatch, FiveNumbers, GleanConfig, GleanStore,
-    Basis, ReviewItem, SavingsRate, Scope, Transaction,
+    Basis, ReviewItem, SavingsRate, Scope, Transaction, TransactionEdit,
 };
 use rust_decimal::Decimal;
 use std::path::{Path, PathBuf};
@@ -128,9 +131,11 @@ fn open_store(dir: &Path, state: &AppState) -> R<()> {
 
 /// The folder picked in the journal setup step.
 fn picked_dir(state: &AppState) -> R<PathBuf> {
-    state.picked_dir.lock()
-        .map_err(|_| "picked-folder lock poisoned".to_string())?
-        .clone()
+    state
+        .capabilities
+        .lock()
+        .map_err(|_| "capabilities lock poisoned".to_string())?
+        .latest_picked_dir()
         .ok_or_else(|| "No folder chosen. Choose a folder first.".to_string())
 }
 
@@ -145,8 +150,11 @@ pub struct PickedDir {
 /// Keep `dir` as the folder in hand and say what it holds.
 pub(crate) fn consider_dir(dir: PathBuf, state: &AppState) -> R<PickedDir> {
     let held = GleanStore::probe_dir(&dir);
-    *state.picked_dir.lock().map_err(|_| "picked-folder lock poisoned".to_string())?
-        = Some(dir.clone());
+    state
+        .capabilities
+        .lock()
+        .map_err(|_| "capabilities lock poisoned".to_string())?
+        .insert(Capability::PickedDir(dir.clone()));
     Ok(PickedDir { dir: dir.to_string_lossy().to_string(), state: held })
 }
 
@@ -212,12 +220,22 @@ pub async fn pick_journal_dir(app: tauri::AppHandle) -> R<Option<PickedDir>> {
 /// store; the GUI calls `open_picked_dir` next. Returns the paths it created.
 #[tauri::command]
 pub async fn init_journal_dir<RT: tauri::Runtime>(
-    tithing_rate: Option<f64>,
+    tithing_rate: Option<serde_json::Value>,
     app: tauri::AppHandle<RT>,
 ) -> R<Vec<String>> {
     with_state(app, move |state| {
         let dir = picked_dir(state)?;
-        let opts = glean_core::store::InitOptions { tithing_rate, year: None };
+        let rate = match tithing_rate {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => {
+                Some(Decimal::from_str(s.trim()).map_err(|_| format!("Invalid tithing rate: {s:?}"))?)
+            }
+            Some(serde_json::Value::Number(n)) => {
+                Some(Decimal::from_str(&n.to_string()).map_err(|_| format!("Invalid tithing rate: {n}"))?)
+            }
+            Some(other) => return Err(format!("Invalid tithing rate: {other}")),
+        };
+        let opts = glean_core::store::InitOptions { tithing_rate: rate, year: None };
         GleanStore::init_dir(&dir, &opts)
             .map(|r| r.created.iter().map(|p| p.to_string_lossy().to_string()).collect())
             .map_err(e)
@@ -278,88 +296,59 @@ pub async fn get_dashboard<RT: tauri::Runtime>(
 ) -> R<DashboardData> {
     check_year(year)?;
     with_store(app, move |store| {
-        // `scope` (optional) narrows the Five Numbers' flows and the category
-        // bars; net worth, tithing, the review count and conflicts stay
-        // whole-ledger (see `glean_core::scope`). Unscoped, the scoped calls
-        // run the exact queries the unscoped ones do.
         let scope = scope.unwrap_or_default();
-        scope.validate().map_err(e)?;
-        // The header period, unscoped: what the Dashboard shows with no scope,
-        // and where the whole-ledger net worth is read under one.
-        // Counted under the one basis the scope carries (As paid by default).
-        let counted = Scope::default().with_basis(scope.basis);
-        let header = match month_opt {
-            Some(m) => store.five_numbers_scoped(year, m, &counted).ok(),
-            None    => store.five_numbers_year_scoped(year, &counted).ok(),
-        };
-        // Under a scope the period follows the scope's own span, exactly as
-        // Insights fits its window and `glean status --tag` reads all dates:
-        // a July trip read $0.00 when the header said October (persona run
-        // 2026-10, S-1). The span is returned so the banner can say so; a
-        // date range in the scope itself still bounds it.
-        let (five_numbers, cats_raw, scope_window) = if scope.is_everything() {
-            (header.clone(), store.category_spending_scoped(year, month_opt, &scope).unwrap_or_default(), None)
+        let summary = store.dashboard_summary(year, month_opt, &scope).map_err(e)?;
+
+        // When scoped, preserve the header period's whole-ledger net worth.
+        let mut five_numbers = summary.five_numbers;
+        if !scope.is_everything() {
+            let counted = Scope::default().with_basis(scope.basis);
+            let header = match month_opt {
+                Some(m) => store.five_numbers_scoped(year, m, &counted).map_err(e)?,
+                None => store.five_numbers_year_scoped(year, &counted).map_err(e)?,
+            };
+            five_numbers.net_worth = header.net_worth;
+        }
+
+        let scope_window = if scope.is_everything() {
+            None
         } else {
             let totals = store.scope_totals(&scope).map_err(e)?;
-            let nums = store.five_numbers_over(&scope).ok().map(|mut n| {
-                // Net worth is never scoped: the header period's figure.
-                if let Some(h) = &header { n.net_worth = h.net_worth; }
-                n
-            });
-            let window = ScopeWindowDto {
+            Some(ScopeWindowDto {
                 first: totals.first.map(|d| d.to_string()),
                 last: totals.last.map(|d| d.to_string()),
                 transactions: totals.transactions,
-            };
-            (nums, store.category_spending_over(&scope).unwrap_or_default(), Some(window))
+            })
         };
-        // One definition with the CLI (`glean_core::analytics::SavingsRate`).
-        let savings_rate = five_numbers.as_ref().map(|n| SavingsRate::of(n, &scope));
-        let categories = cats_raw.into_iter()
+
+        let categories = summary
+            .categories
+            .into_iter()
             .map(|(k, v)| [k, v.to_string()])
             .collect();
-        let unreviewed_count = store.unreviewed_transactions(None, None)
-            .map(|v| v.len()).unwrap_or(0);
-        let conflict_count = store.conflict_files().len();
-        let tithing = store.tithing_status(year).ok().map(TithingDto::from);
-        // The rate on gross pay and on take-home, over the months the
-        // figures above cover.
-        let months: Vec<String> = match (scope.from, scope.to) {
-            (Some(f), Some(t)) => months_between(f, t),
-            _ => match month_opt {
-                Some(m) => vec![format!("{year}-{m:02}")],
-                None => (1..=12).map(|m| format!("{year}-{m:02}")).collect(),
-            },
-        };
-        let savings_rates = store.savings_rates(&months, &scope).ok();
+        let tithing = Some(TithingDto::from(store.tithing_status(year).map_err(e)?));
         let spread_items = if scope.basis == Basis::Spread {
-            store.spread_items(&scope).unwrap_or_default()
+            summary.spread_items
         } else {
             Vec::new()
         };
 
         Ok(DashboardData {
-            five_numbers, categories, unreviewed_count, conflict_count, tithing, savings_rate, scope_window,
+            five_numbers: Some(five_numbers),
+            categories,
+            unreviewed_count: summary.unreviewed_count,
+            conflict_count: summary.conflict_count,
+            tithing,
+            savings_rate: Some(summary.savings_rate),
+            scope_window,
             basis: scope.basis,
             basis_note: scope.basis.cash_flow_note().map(str::to_string),
-            savings_rates,
+            savings_rates: Some(summary.savings_rates),
             spread_items,
-            load_warnings: store.load_warnings().unwrap_or_default(),
+            load_warnings: summary.load_warnings,
         })
     })
     .await
-}
-
-/// "YYYY-MM" for every month from `from`'s through `to`'s, oldest first.
-fn months_between(from: chrono::NaiveDate, to: chrono::NaiveDate) -> Vec<String> {
-    use chrono::Datelike;
-    let mut out = Vec::new();
-    let (mut y, mut m) = (from.year(), from.month());
-    while (y, m) <= (to.year(), to.month()) && out.len() < 1200 {
-        out.push(format!("{y}-{m:02}"));
-        if m == 12 { y += 1; m = 1 } else { m += 1 }
-    }
-    out
 }
 
 // ── Views, Three buckets, safe to spend, balance sheet ───────────────────────
@@ -800,52 +789,12 @@ pub async fn get_category_spending(
 
 // ── Import ────────────────────────────────────────────────────────────────────
 
-/// What a commit is told when the pending slot no longer holds its preview.
-///
-/// Phrased for the person, not the protocol: the only useful move is to pick
-/// the file again, and saying so beats naming a token they never saw.
-const STALE_PREVIEW: &str = "preview is stale — open the file again";
-
-/// Take the pending preview out of `slot`, but only when it is the one the
-/// caller is looking at.
-///
-/// Previews and commits are separate IPC calls, and since WP-31a they run
-/// concurrently. A preview releases the store lock before it writes the slot,
-/// so with two in flight the slot order and the order their responses reach the
-/// GUI can diverge: A parses, B parses and stores, A stores, B's preview is
-/// what the user is reading — and a commit that blindly `take()`s the slot
-/// writes A's file. The token closes that: the commit names the preview it is
-/// showing, and anything else is refused.
-///
-/// A mismatch leaves the slot **untouched** on purpose. The preview sitting
-/// there is some window's live screen; clearing it here would turn one refused
-/// commit into two.
-fn take_matching<T>(slot: &mut crate::state::Pending<T>, token: &str, empty: &str) -> R<T> {
-    match slot.take() {
-        Some((held, preview)) if held == token => Ok(preview),
-        Some(other) => {
-            *slot = Some(other);
-            Err(STALE_PREVIEW.to_string())
-        }
-        None => Err(empty.to_string()),
-    }
-}
-
-// The empty-slot twins of `STALE_PREVIEW`, and written in the same register: a
-// sentence for the person looking at the screen, not a note to whoever wired the
-// commands up. "call import_preview first" named an API the user cannot call and
-// told them nothing about what to do with the window in front of them.
-const NO_PENDING_IMPORT: &str = "nothing is waiting to be imported — open the file again";
-const NO_PENDING_FOLDER: &str = "nothing is waiting to be imported — open the folder again";
-
 /// Which kind of statement the user is choosing; it sets the dialog's filter.
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StatementKind { Csv, Pdf }
 
-/// Preview the statement the user picks in a file dialog this command opens
-/// itself. The picked file is kept here, so the column-mapping commands below
-/// work on it without the page naming it. None when the user cancels.
+/// Preview the statement the user picks in a file dialog this command opens itself.
 #[tauri::command]
 pub async fn import_preview<RT: tauri::Runtime>(
     kind: StatementKind,
@@ -863,34 +812,36 @@ pub async fn import_preview<RT: tauri::Runtime>(
     .await
 }
 
-/// Preview `path`, a file the user picked or shared, keep it as the statement
-/// in hand, and park the preview for `import_commit`.
+/// Preview `path` and register both the statement handle and the preview handle
+/// in `state.capabilities` (`GL-11`).
 pub(crate) fn preview_statement(path: PathBuf, state: &AppState) -> R<ImportPreviewDto> {
-    *state.picked_statement.lock()
-        .map_err(|_| "picked-statement lock poisoned".to_string())?
-        = Some(path.clone());
+    state
+        .capabilities
+        .lock()
+        .map_err(|_| "capabilities lock poisoned".to_string())?
+        .insert(Capability::PickedStatement(path.clone()));
     let preview = {
         let guard = state.store.lock()
             .map_err(|_| "store lock poisoned".to_string())?;
         let store = guard.as_ref().ok_or("Store not initialized")?;
         store.import_preview(&path).map_err(e)?
-    };  // store lock released here
+    };
 
-    // Minted here, returned in the DTO, and stored beside the preview: the
-    // commit has to present it back. See `take_matching`.
-    let token = uuid::Uuid::new_v4().to_string();
-    let dto = ImportPreviewDto::from_preview(&preview, token.clone());
-    *state.pending_import.lock()
-        .map_err(|_| "pending-import lock poisoned".to_string())?
-        = Some((token, preview));
-    Ok(dto)
+    let token = state
+        .capabilities
+        .lock()
+        .map_err(|_| "capabilities lock poisoned".to_string())?
+        .insert(Capability::ImportPreview(preview.clone()));
+    Ok(ImportPreviewDto::from_preview(&preview, token))
 }
 
 /// The statement the user last picked or shared.
 fn picked_statement(state: &AppState) -> R<PathBuf> {
-    state.picked_statement.lock()
-        .map_err(|_| "picked-statement lock poisoned".to_string())?
-        .clone()
+    state
+        .capabilities
+        .lock()
+        .map_err(|_| "capabilities lock poisoned".to_string())?
+        .latest_picked_statement()
         .ok_or_else(|| "No statement chosen. Pick a file first.".to_string())
 }
 
@@ -901,32 +852,45 @@ pub async fn import_commit<RT: tauri::Runtime>(
     app: tauri::AppHandle<RT>,
 ) -> R<ImportResultDto> {
     with_state(app, move |state| {
-        let preview = {
-            let mut slot = state.pending_import.lock()
-                .map_err(|_| "pending-import lock poisoned".to_string())?;
-            take_matching(&mut slot, &preview_token, NO_PENDING_IMPORT)?
-        };  // pending slot released before the store lock, as it always was
-        let mut guard = state.store.lock()
-            .map_err(|_| "store lock poisoned".to_string())?;
-        let store = guard.as_mut().ok_or("Store not initialized")?;
+        // Borrow without evicting: a validation failure on overrides must leave
+        // the preview handle alive so the user can correct and retry (`GL-11`).
+        let preview = state
+            .capabilities
+            .lock()
+            .map_err(|_| "capabilities lock poisoned".to_string())?
+            .borrow_import_preview(&preview_token)
+            .map_err(str::to_string)?;
 
-        let result = match overrides {
-            None => store.import_commit(&preview).map_err(e)?,
+        let core_overrides = match overrides {
+            None => None,
             Some(dtos) => {
-                // Convert DTOs to core PreviewOverride
-                let mut core_overrides: Vec<glean_core::importer::pipeline::PreviewOverride> =
-                    Vec::with_capacity(dtos.len());
+                let mut list = Vec::with_capacity(dtos.len());
                 for dto in dtos {
                     let id = uuid::Uuid::parse_str(&dto.tx_id).map_err(e)?;
-                    core_overrides.push(glean_core::importer::pipeline::PreviewOverride {
+                    list.push(glean_core::importer::pipeline::PreviewOverride {
                         tx_id: id,
                         category: dto.category,
                         tags: dto.tags,
                     });
                 }
-                store.import_commit_with_overrides(&preview, &core_overrides).map_err(e)?
+                Some(list)
             }
         };
+
+        let result = {
+            let mut guard = state.store.lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            let store = guard.as_mut().ok_or("Store not initialized")?;
+            match core_overrides {
+                None => store.import_commit(&preview).map_err(e)?,
+                Some(list) => store.import_commit_with_overrides(&preview, &list).map_err(e)?,
+            }
+        };
+
+        // Evict ONLY after commit succeeds.
+        if let Ok(mut caps) = state.capabilities.lock() {
+            caps.evict(&preview_token);
+        }
 
         Ok(ImportResultDto::from(result))
     })
@@ -1062,6 +1026,72 @@ pub async fn find_amazon_matches(tx_id: String, app: tauri::AppHandle) -> R<Vec<
     .await
 }
 
+/// Effective Amazon category -> hledger account mapping (`GL-07`).
+#[tauri::command]
+pub async fn get_amazon_category_map(
+    app: tauri::AppHandle,
+) -> R<std::collections::HashMap<String, String>> {
+    with_store(app, |store| Ok(store.amazon_category_map())).await
+}
+
+/// Exact-Decimal category creep (`GL-07`).
+#[tauri::command]
+pub async fn category_creep<RT: tauri::Runtime>(
+    months: Vec<String>,
+    depth: u8,
+    window: usize,
+    scope: Option<Scope>,
+    app: tauri::AppHandle<RT>,
+) -> R<Vec<glean_core::analytics::insights::CreepRow>> {
+    with_store(app, move |store| {
+        let s = scope.unwrap_or_default();
+        store.category_creep_scoped(&months, depth, window, &s).map_err(e)
+    })
+    .await
+}
+
+/// Exact-Decimal spending category tree (`GL-07`).
+#[tauri::command]
+pub async fn category_tree<RT: tauri::Runtime>(
+    months: Vec<String>,
+    scope: Option<Scope>,
+    app: tauri::AppHandle<RT>,
+) -> R<glean_core::analytics::insights::CategoryTreeNode> {
+    with_store(app, move |store| {
+        let s = scope.unwrap_or_default();
+        store.category_tree_scoped(&months, &s).map_err(e)
+    })
+    .await
+}
+
+/// Exact-Decimal typical-month savings breakdown (`GL-07`).
+#[tauri::command]
+pub async fn typical_savings_totals<RT: tauri::Runtime>(
+    months: Vec<String>,
+    depth: u8,
+    scope: Option<Scope>,
+    app: tauri::AppHandle<RT>,
+) -> R<glean_core::analytics::insights::TypicalTotals> {
+    with_store(app, move |store| {
+        let s = scope.unwrap_or_default();
+        store.typical_savings_totals(&months, depth, &s).map_err(e)
+    })
+    .await
+}
+
+/// Composable atomic transaction edit command (`GL-06`).
+#[tauri::command]
+pub async fn apply_transaction_edits<RT: tauri::Runtime>(
+    edits: Vec<TransactionEdit>,
+    description: Option<String>,
+    app: tauri::AppHandle<RT>,
+) -> R<usize> {
+    with_store(app, move |store| {
+        store.apply_transaction_edits(&edits, description.as_deref()).map_err(e)
+    })
+    .await
+}
+
 /// Total count of stored Amazon orders. Used by the Import screen to show
 /// a "X Amazon orders stored" badge.
 #[tauri::command]
@@ -1114,12 +1144,12 @@ pub async fn import_preview_with_custom(
             store.import_preview_with_custom(&path, &slug).map_err(e)?
         };
 
-        let token = uuid::Uuid::new_v4().to_string();
-        let dto = ImportPreviewDto::from_preview(&preview, token.clone());
-        *state.pending_import.lock()
-            .map_err(|_| "pending-import lock poisoned".to_string())?
-            = Some((token, preview));
-        Ok(dto)
+        let token = state
+            .capabilities
+            .lock()
+            .map_err(|_| "capabilities lock poisoned".to_string())?
+            .insert(Capability::ImportPreview(preview.clone()));
+        Ok(ImportPreviewDto::from_preview(&preview, token))
     })
     .await
 }
@@ -1555,10 +1585,11 @@ pub(crate) fn preview_folder(path: &Path, state: &AppState) -> R<FolderImportSum
     let ok_files    = folder_preview.previews.len();
     let error_files = folder_preview.errors.len();
 
-    let token = uuid::Uuid::new_v4().to_string();
-    *state.pending_folder_import.lock()
-        .map_err(|_| "pending-folder-import lock poisoned".to_string())?
-        = Some((token.clone(), folder_preview.previews));
+    let token = state
+        .capabilities
+        .lock()
+        .map_err(|_| "capabilities lock poisoned".to_string())?
+        .insert(Capability::FolderImport(folder_preview.previews));
 
     Ok(FolderImportSummaryDto {
         total_files:      ok_files + error_files,
@@ -1577,27 +1608,29 @@ pub async fn import_folder_commit<RT: tauri::Runtime>(
     app: tauri::AppHandle<RT>,
 ) -> R<FolderImportResultDto> {
     with_state(app, move |state| {
-        let previews = {
-            let mut slot = state.pending_folder_import.lock()
-                .map_err(|_| "pending-folder-import lock poisoned".to_string())?;
-            take_matching(&mut slot, &preview_token, NO_PENDING_FOLDER)?
+        let previews = state
+            .capabilities
+            .lock()
+            .map_err(|_| "capabilities lock poisoned".to_string())?
+            .borrow_folder_import(&preview_token)
+            .map_err(str::to_string)?;
+
+        let results = {
+            let mut store_guard = state.store.lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            let store = store_guard.as_mut().ok_or("Store not initialized")?;
+            store.import_commit_many(&previews).map_err(e)?
         };
 
-        let mut store_guard = state.store.lock()
-            .map_err(|_| "store lock poisoned".to_string())?;
-        let store = store_guard.as_mut().ok_or("Store not initialized")?;
+        if let Ok(mut caps) = state.capabilities.lock() {
+            caps.evict(&preview_token);
+        }
 
         let mut total_imported   = 0usize;
         let mut total_duplicates = 0usize;
         let mut errors           = Vec::new();
         let mut committed        = 0usize;
 
-        // One undo entry for the whole folder (WP-07): Ctrl+Z takes it all back.
-        let results = store.import_commit_many(&previews).map_err(e)?;
-        // Counted by what each file wrote: a file whose rows are all
-        // duplicates committed nothing, and one that failed after writing
-        // (statement copy, a paystub's void) still put its rows in the
-        // journal — both must be counted as what they are.
         for (preview, outcome) in previews.iter().zip(results) {
             total_imported   += outcome.result.imported_count;
             total_duplicates += outcome.result.duplicate_count;
@@ -2007,45 +2040,51 @@ pub async fn default_report_months(
 
 #[cfg(test)]
 mod tests {
-    use super::{take_matching, STALE_PREVIEW};
+    use crate::state::{
+        Capability, CapabilityTable, MAX_CAPABILITIES, NO_PENDING_IMPORT, STALE_PREVIEW,
+    };
+    use std::path::PathBuf;
 
-    /// The pending slot is one slot, and since WP-31a two previews can be in
-    /// flight at once. These three cases are the whole contract that keeps a
-    /// commit from writing a file the user never looked at.
-    ///
-    /// The commands themselves need a running Tauri app to exercise, so the
-    /// decision is factored out to where it can be tested for real rather than
-    /// asserted about in a comment.
-    #[test]
-    fn a_matching_token_takes_the_preview_and_empties_the_slot() {
-        let mut slot = Some(("tok-a".to_string(), "preview-a"));
-        assert_eq!(take_matching(&mut slot, "tok-a", "empty"), Ok("preview-a"));
-        assert!(slot.is_none(), "a taken preview must not be committable twice");
+    fn dummy_preview() -> glean_core::store::ImportPreview {
+        glean_core::store::ImportPreview {
+            institution: glean_core::store::Institution::ChaseChecking,
+            custom_parser_slug: None,
+            source_path: PathBuf::from("sample.csv"),
+            institution_account: "assets:checking:chase".into(),
+            new_transactions: vec![],
+            duplicates: vec![],
+            journal_paths: vec![],
+            statement_dest: None,
+            skipped_rows: 0,
+            paystub: None,
+        }
     }
 
     #[test]
-    fn a_stale_token_is_refused_and_the_slot_is_left_alone() {
-        // The slot holds B (the later preview); the commit is A's, from a
-        // screen that has since been superseded.
-        let mut slot = Some(("tok-b".to_string(), "preview-b"));
-        assert_eq!(
-            take_matching(&mut slot, "tok-a", "empty"),
-            Err(STALE_PREVIEW.to_string()),
-        );
-        assert_eq!(
-            slot,
-            Some(("tok-b".to_string(), "preview-b")),
-            "refusing A's commit must not throw away B — B is someone's live screen",
-        );
+    fn borrow_preserves_preview_until_explicit_evict() {
+        let mut table = CapabilityTable::default();
+        let tok = table.insert(Capability::ImportPreview(dummy_preview()));
+        assert!(table.borrow_import_preview(&tok).is_ok());
+        assert!(table.borrow_import_preview(&tok).is_ok());
+        assert!(table.evict(&tok));
+        assert_eq!(table.borrow_import_preview(&tok).unwrap_err(), NO_PENDING_IMPORT);
     }
 
     #[test]
-    fn an_empty_slot_reports_that_there_is_nothing_pending() {
-        let mut slot: crate::state::Pending<&str> = None;
-        assert_eq!(
-            take_matching(&mut slot, "tok-a", "nothing pending"),
-            Err("nothing pending".to_string()),
-        );
+    fn unknown_token_while_other_preview_live_returns_stale() {
+        let mut table = CapabilityTable::default();
+        let tok_b = table.insert(Capability::ImportPreview(dummy_preview()));
+        assert_eq!(table.borrow_import_preview("tok-a").unwrap_err(), STALE_PREVIEW);
+        assert!(table.borrow_import_preview(&tok_b).is_ok());
+    }
+
+    #[test]
+    fn capability_table_is_bounded() {
+        let mut table = CapabilityTable::default();
+        for i in 0..(MAX_CAPABILITIES + 10) {
+            table.insert(Capability::PickedStatement(PathBuf::from(format!("f{i}.csv"))));
+        }
+        assert_eq!(table.len(), MAX_CAPABILITIES);
     }
 
     /// Every `#[tauri::command]` in this crate must be `pub async fn`.

@@ -3,11 +3,7 @@
 [tithing]
 base_accounts = ["income:salary"]
 exclude_accounts = ["expenses:taxes"]
-rate = 0.10
-
-[sync]
-journal_dir = "."
-cache_path = ":memory:"
+rate = "0.10"
 
 # Imports from these statement formats land on the sample accounts.
 [import.accounts]

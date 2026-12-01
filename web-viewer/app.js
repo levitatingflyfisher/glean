@@ -240,10 +240,12 @@ function renderTx(txns) {
   body.innerHTML = txns.map((t) => {
     const cat = (t.postings.find((p) => p.account.startsWith('expenses:') || p.account.startsWith('income:'))
       || t.postings[0] || {}).account || '';
+    const isTransfer = t.household && t.household.flow === 'transfer';
+    const amtText = isTransfer ? `transfer ${money(t.household.moved)}` : money(t.amount);
     return `<tr>
       <td>${t.date}</td>
       <td>${escape(t.payee)}</td>
-      <td class="num">${money(t.amount)}</td>
+      <td class="num">${amtText}</td>
       <td><span class="cat-chip">${escape(cat)}</span></td>
       <td class="ctr">${t.reviewed ? '<span class="tick">✓</span>' : '<span class="pending">!</span>'}</td>
     </tr>`;
@@ -368,11 +370,7 @@ account liabilities:credit:sample-card
   config: `[tithing]
 base_accounts = ["income:salary"]
 exclude_accounts = []
-rate = 0.10
-
-[sync]
-journal_dir = "."
-cache_path = ":memory:"
+rate = "0.10"
 `,
 };
 // END GENERATED SAMPLE

@@ -249,7 +249,7 @@ fn every_mutator() -> Vec<(&'static str, Op, Op)> {
         ("link_reimbursement", none(), Box::new(|s, _| s.link_reimbursement(id(PAYROLL), id(GROCERY)).unwrap())),
         ("declare_account", none(), Box::new(|s, _| s.declare_account("expenses:pets").unwrap())),
         ("update_config", none(), Box::new(|s, _| {
-            s.update_config(&ConfigPatch { tithing_rate: Some(0.12), ..Default::default() }).unwrap()
+            s.update_config(&ConfigPatch { tithing_rate: Some(dec!(0.12)), ..Default::default() }).unwrap()
         })),
         ("add_categorization_rule", none(), Box::new(|s, _| {
             s.add_categorization_rule("CORNER GROCERY", "expenses:food:groceries", None).unwrap()
@@ -465,17 +465,17 @@ fn redo_all_reproduces_the_final_state_when_the_run_ends_on_a_mutation() {
     let start = f.snapshot();
     store.mark_reviewed(id(GROCERY)).unwrap();
     store.add_tags_many(&[id(TITHE)], &["trip:sample-2026".into()]).unwrap();
-    store.update_config(&ConfigPatch { tithing_rate: Some(0.2), ..Default::default() }).unwrap();
+    store.update_config(&ConfigPatch { tithing_rate: Some(dec!(0.2)), ..Default::default() }).unwrap();
     store.void_transaction(id(PAYROLL), "dup", true).unwrap();
     let end = f.snapshot();
     let mut n = 0;
     while store.undo(None).is_ok() { n += 1; }
     assert_eq!(n, 4);
     assert_same(&start, &f.snapshot(), "undo-all");
-    assert!((store.get_config().tithing.rate - 0.10).abs() < 1e-9, "config re-read after undo");
+    assert_eq!(store.get_config().tithing.rate, dec!(0.10), "config re-read after undo");
     while store.redo(None).is_ok() {}
     assert_same(&end, &f.snapshot(), "redo-all");
-    assert!((store.get_config().tithing.rate - 0.2).abs() < 1e-9);
+    assert_eq!(store.get_config().tithing.rate, dec!(0.2));
 }
 
 #[test]
@@ -918,6 +918,33 @@ fn removing_a_three_month_batch_under_newer_changes_takes_every_row() {
         let text = fs::read_to_string(f.data().join(rel)).unwrap();
         assert!(!text.contains("GROCER"), "{rel}: {text}");
     }
+}
+
+#[test]
+fn undo_import_batch_does_not_leave_trailing_blank_line_at_eof() {
+    let f = Fixture::new();
+    let march = f.data().join("2026/03-march.journal");
+    fs::create_dir_all(march.parent().unwrap()).unwrap();
+    let initial = "\
+2026-03-01 * Existing Cafe
+    ; glean-id: 11111111-1111-4111-8111-111111111111
+    expenses:food:coffee     $5.00
+    assets:checking:chase   -$5.00
+";
+    fs::write(&march, initial).unwrap();
+
+    let mut store = f.store();
+    let p = store.import_preview(&f.inbox("chase_checking.csv")).unwrap();
+    let r = store.import_commit(&p).unwrap();
+    // Put a newer change on top so undo_import_batch exercises the CST stripper.
+    store.set_notes(id(TITHE), "newer note").unwrap();
+    store.undo_import_batch(r.batch_id.as_deref().unwrap()).unwrap();
+
+    let after = fs::read_to_string(&march).unwrap();
+    assert_eq!(
+        after, initial,
+        "undo_import_batch must restore clean EOF without an extra trailing blank line"
+    );
 }
 
 // ── a folder import's statement copies (leftovers item 4) ──────────────────

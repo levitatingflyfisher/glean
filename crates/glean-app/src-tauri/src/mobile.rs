@@ -125,22 +125,40 @@ pub async fn choose_mobile_journal_dir(place: JournalPlace, app: tauri::AppHandl
     .map_err(e)?
 }
 
-/// Preview the file the user shared to Glean through the Android share sheet,
-/// if there is one. MainActivity.kt copies the file into the app cache and
-/// writes its path to a marker file; this reads and removes the marker. The
-/// page never sees or names the path. None when nothing was shared.
+/// Enqueue a shared statement copied into `<cache>/shared/` by the Android
+/// host bridge (`GL-08`). Takes only the bare cache filename token (never an
+/// arbitrary path) and validates it stays inside `<cache>/shared/` before
+/// accepting it into the managed in-process queue (no `pending_share.txt`
+/// disk marker file).
+#[tauri::command]
+pub async fn submit_shared_file(shared_name: String, app: tauri::AppHandle) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = shared_name.trim();
+        if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
+            return Err("A shared file must sit in the app cache".to_string());
+        }
+        let cache_dir = app.path().app_cache_dir().map_err(e)?;
+        let candidate = cache_dir.join("shared").join(name);
+        let validated = shared_file_in_cache(&cache_dir, &candidate)?;
+        app.state::<AppState>().enqueue_shared_path(validated)
+    })
+    .await
+    .map_err(e)?
+}
+
+/// Preview the next file delivered through the Android share sheet via the
+/// managed in-process `pending_shares` queue (`GL-08`). Returns `None` when
+/// nothing is queued.
 #[tauri::command]
 pub async fn import_shared_file(app: tauri::AppHandle) -> R<Option<ImportPreviewDto>> {
     tauri::async_runtime::spawn_blocking(move || {
-        let cache_dir = app.path().app_cache_dir().map_err(e)?;
-        let pending = cache_dir.join("pending_share.txt");
-        if !pending.exists() {
+        let state = app.state::<AppState>();
+        let Some(path) = state.pop_shared_path()? else {
             return Ok(None);
-        }
-        let path = std::fs::read_to_string(&pending).map_err(e)?;
-        let _ = std::fs::remove_file(&pending);
-        let path = shared_file_in_cache(&cache_dir, Path::new(path.trim()))?;
-        crate::commands::preview_statement(path, app.state::<AppState>().inner()).map(Some)
+        };
+        let cache_dir = app.path().app_cache_dir().map_err(e)?;
+        let path = shared_file_in_cache(&cache_dir, &path)?;
+        crate::commands::preview_statement(path, state.inner()).map(Some)
     })
     .await
     .map_err(e)?

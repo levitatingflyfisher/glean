@@ -25,7 +25,7 @@ fn init_then_open_works_with_tithing_off() {
 #[test]
 fn init_with_a_rate_turns_tithing_on() {
     let t = tempfile::tempdir().unwrap();
-    GleanStore::init_dir(t.path(), &InitOptions { tithing_rate: Some(0.10), year: Some(2026) }).unwrap();
+    GleanStore::init_dir(t.path(), &InitOptions { tithing_rate: Some(rust_decimal_macros::dec!(0.10)), year: Some(2026) }).unwrap();
     let store = GleanStore::from_dir(t.path()).unwrap();
     let s = store.tithing_status(2026).unwrap();
     assert!(!s.off);
@@ -68,7 +68,7 @@ fn init_beside_existing_journals_keeps_accounts_journal_untouched() {
 #[test]
 fn init_rejects_a_bad_rate() {
     let t = tempfile::tempdir().unwrap();
-    let err = GleanStore::init_dir(t.path(), &InitOptions { tithing_rate: Some(10.0), year: None }).unwrap_err();
+    let err = GleanStore::init_dir(t.path(), &InitOptions { tithing_rate: Some(rust_decimal_macros::dec!(10.0)), year: None }).unwrap_err();
     assert!(err.to_string().contains("from 0 (off) to 1"), "{err}");
     assert!(!t.path().join("glean.toml").exists());
 }

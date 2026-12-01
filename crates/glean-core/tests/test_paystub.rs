@@ -770,8 +770,8 @@ fn a_split_stub_before_its_statements_absorbs_each_deposit() {
         tx.date = day.parse().unwrap();
         tx.import_source = Some("chase".into());
         tx.postings = vec![
-            Posting { account: acct.into(), amount, currency: "USD".into(), tags: vec![] },
-            Posting { account: "income:uncategorized".into(), amount: -amount, currency: "USD".into(), tags: vec![] },
+            Posting { account: acct.into(), amount, currency: "USD".into(), tags: vec![], balance_assertion: None },
+            Posting { account: "income:uncategorized".into(), amount: -amount, currency: "USD".into(), tags: vec![], balance_assertion: None },
         ];
         let d = store.find_import_duplicates(&[tx], acct).unwrap();
         assert_eq!(d.len(), 1, "{acct}: the stub's leg already books this deposit");

@@ -34,8 +34,11 @@
 use crate::{
     error::{GleanError, Result},
     importer::writer::journal_path_for,
-    journal_rewriter::{find_voided, is_header_line, strip_void_prefix, VOID_MARKER},
-    parser::journal::parse_journal_str,
+    journal_rewriter::find_voided,
+    parser::{
+        cst::{self, JournalItem},
+        journal::parse_journal_str,
+    },
 };
 use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
@@ -127,26 +130,13 @@ pub(crate) fn month_journals(journal_dir: &Path) -> Vec<(PathBuf, (i32, u32))> {
     out
 }
 
-/// A line without its line ending.
-fn bare(line: &str) -> &str {
-    line.strip_suffix('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).unwrap_or(line)
-}
-
 fn is_blank(line: &str) -> bool {
-    bare(line).trim().is_empty()
+    line.trim().is_empty()
 }
 
-fn is_indented(line: &str) -> bool {
-    line.starts_with(' ') || line.starts_with('\t')
-}
-
-fn is_voided_header(line: &str) -> bool {
-    let l = bare(line);
-    l.starts_with(';') && is_header_line(strip_void_prefix(l))
-}
-
-/// A block found in a file: lines `start..end`, its date, whether voided,
-/// and whether it carries a glean-id.
+/// A CST block projection for refiling: byte span `start..end` (including
+/// attached leading comments), its date, whether voided, and whether it carries
+/// an explicit `; glean-id:`.
 #[derive(Debug, Clone)]
 struct Block {
     start: usize,
@@ -156,71 +146,38 @@ struct Block {
     has_id: bool,
 }
 
-fn header_date(header: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(header.get(..10)?, "%Y-%m-%d").ok()
-}
-
-/// The blocks of a file, in order. `lines` keep their line endings.
-fn blocks_of(lines: &[&str]) -> Vec<Block> {
+/// Derive blocks directly from the single canonical Journal CST (`parser::cst`).
+fn blocks_of(text: &str) -> Vec<Block> {
+    let Ok(doc) = cst::parse_document(text, "refile", "") else {
+        return Vec::new();
+    };
     let mut blocks = Vec::new();
-    let mut claimed_until = 0usize; // lines before this belong to an earlier block
-    let mut i = 0;
-    while i < lines.len() {
-        let line = bare(lines[i]);
-        let (voided, end) = if !line.starts_with(';') && is_header_line(line) {
-            // Live: indented lines and column-0 comments up to a blank line or
-            // another column-0 line; trailing column-0 comments are not its own.
-            let mut last = i;
-            let mut j = i + 1;
-            while j < lines.len() {
-                let l = lines[j];
-                if is_blank(l) || is_voided_header(l) {
-                    break;
-                }
-                if is_indented(l) {
-                    last = j;
-                } else if !l.starts_with(';') {
-                    break;
-                }
-                j += 1;
+    for item in doc.items {
+        match item {
+            JournalItem::Transaction(tx) => {
+                let has_id = tx.explicit_id.is_some()
+                    || text[tx.full_span.clone()]
+                        .lines()
+                        .any(|l| l.trim_start().starts_with("; glean-id:"));
+                blocks.push(Block {
+                    start: tx.attached_leading_start,
+                    end: tx.full_span.end,
+                    date: Some(tx.date),
+                    voided: false,
+                    has_id,
+                });
             }
-            (false, last + 1)
-        } else if is_voided_header(lines[i]) {
-            let mut j = i + 1;
-            while j < lines.len() {
-                let l = bare(lines[j]);
-                if !l.starts_with(';') {
-                    break;
-                }
-                let s = strip_void_prefix(l);
-                if s.trim().is_empty() || !(s.starts_with(' ') || s.starts_with('\t')) {
-                    break;
-                }
-                j += 1;
+            JournalItem::VoidedTransaction(v) => {
+                blocks.push(Block {
+                    start: v.attached_leading_start,
+                    end: v.full_span.end,
+                    date: Some(v.date),
+                    voided: true,
+                    has_id: v.explicit_id.is_some(),
+                });
             }
-            (true, j)
-        } else {
-            i += 1;
-            continue;
-        };
-        let header = if voided { strip_void_prefix(line) } else { line };
-        // Attached comments: column-0 `;` lines directly above, not part of an
-        // earlier block. A run reaching the first line is the file's preamble
-        // and stays — except a voided block's own marker.
-        let mut start = i;
-        while start > claimed_until && bare(lines[start - 1]).starts_with(';') && !is_blank(lines[start - 1]) {
-            start -= 1;
+            _ => {}
         }
-        if start == 0 && start < i {
-            start = if voided && i > 0 && bare(lines[i - 1]).starts_with(VOID_MARKER) { i - 1 } else { i };
-        }
-        let has_id = lines[i..end].iter().any(|l| {
-            let s = if voided { strip_void_prefix(bare(l)) } else { bare(l) };
-            s.trim_start().starts_with("; glean-id:")
-        });
-        blocks.push(Block { start, end, date: header_date(header), voided, has_id });
-        claimed_until = end;
-        i = end;
     }
     blocks
 }
@@ -230,44 +187,58 @@ fn eol_of(line: &str) -> &'static str {
 }
 
 /// A block's text, ending with a line ending.
-fn block_text(lines: &[&str], b: &Block) -> String {
-    let mut s: String = lines[b.start..b.end].concat();
+fn block_text(text: &str, b: &Block) -> String {
+    let mut s = text[b.start..b.end].to_string();
     if !s.ends_with('\n') {
-        s.push_str(eol_of(lines[b.start]));
+        s.push_str(cst::dominant_eol(text));
     }
     s
 }
 
-/// `text` with the line ranges in `remove` taken out, along with the blank
+/// `text` with the byte ranges in `remove` taken out, along with the blank
 /// lines that separated each from what follows (or, at the end of the file,
 /// from what precedes).
 fn remove_blocks(text: &str, remove: &[(usize, usize)]) -> String {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let mut drop = vec![false; lines.len()];
+    let raw_lines = cst::split_raw_lines(text);
+    let mut drop = vec![false; raw_lines.len()];
     for &(s, e) in remove {
-        for d in &mut drop[s..e] {
-            *d = true;
+        let mut first_idx = None;
+        let mut last_idx = 0usize;
+        for (idx, rl) in raw_lines.iter().enumerate() {
+            if rl.full_span.start >= s && rl.full_span.end <= e {
+                drop[idx] = true;
+                if first_idx.is_none() {
+                    first_idx = Some(idx);
+                }
+                last_idx = idx + 1;
+            }
         }
-        let mut j = e;
-        while j < lines.len() && is_blank(lines[j]) {
+        let Some(start_line) = first_idx else { continue };
+        let mut j = last_idx;
+        while j < raw_lines.len() && is_blank(raw_lines[j].text) {
             j += 1;
         }
-        if j < lines.len() {
-            for d in &mut drop[e..j] {
+        if j < raw_lines.len() {
+            for d in &mut drop[last_idx..j] {
                 *d = true;
             }
         } else {
-            for d in &mut drop[e..] {
+            for d in &mut drop[last_idx..] {
                 *d = true;
             }
-            let mut k = s;
-            while k > 0 && (is_blank(lines[k - 1]) || drop[k - 1]) {
+            let mut k = start_line;
+            while k > 0 && (is_blank(raw_lines[k - 1].text) || drop[k - 1]) {
                 k -= 1;
                 drop[k] = true;
             }
         }
     }
-    lines.iter().zip(&drop).filter(|(_, d)| !**d).map(|(l, _)| *l).collect()
+    raw_lines
+        .iter()
+        .zip(&drop)
+        .filter(|(_, d)| !**d)
+        .map(|(rl, _)| &text[rl.full_span.clone()])
+        .collect()
 }
 
 /// `text` with each `(date, block)` of `incoming` (already in date order)
@@ -275,13 +246,12 @@ fn remove_blocks(text: &str, remove: &[(usize, usize)]) -> String {
 fn insert_blocks(text: &str, incoming: &[(NaiveDate, String)]) -> String {
     let mut out = text.to_string();
     for (date, block) in incoming {
-        let lines: Vec<&str> = out.split_inclusive('\n').collect();
-        let blocks = blocks_of(&lines);
+        let blocks = blocks_of(&out);
         let eol = eol_of(block.split_inclusive('\n').next().unwrap_or("\n"));
         match blocks.iter().find(|b| b.date.is_some_and(|d| d > *date)) {
             Some(b) => {
-                let before: String = lines[..b.start].concat();
-                let after: String = lines[b.start..].concat();
+                let before = &out[..b.start];
+                let after = &out[b.start..];
                 out = format!("{before}{block}{eol}{after}");
             }
             None => {
@@ -324,8 +294,7 @@ pub(crate) fn plan(journal_dir: &Path) -> Result<Planned> {
     let mut pairs: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
 
     for (si, (path, ym, text)) in texts.iter().enumerate() {
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        for (bi, b) in blocks_of(&lines).iter().enumerate() {
+        for (bi, b) in blocks_of(text).iter().enumerate() {
             let Some(date) = b.date else { continue };
             let bym = (date.year(), date.month());
             if bym == *ym {
@@ -340,7 +309,7 @@ pub(crate) fn plan(journal_dir: &Path) -> Result<Planned> {
                 .or_insert_with(|| journal_path_for(journal_dir, bym.0, bym.1))
                 .clone();
             removals.entry(path.clone()).or_default().push((b.start, b.end));
-            incoming.entry(target.clone()).or_default().push((date, si, bi, block_text(&lines, b)));
+            incoming.entry(target.clone()).or_default().push((date, si, bi, block_text(text, b)));
             let key = (
                 rel_string(path.strip_prefix(journal_dir).unwrap_or(path)),
                 rel_string(target.strip_prefix(journal_dir).unwrap_or(&target)),
@@ -460,11 +429,10 @@ mod tests {
     #[test]
     fn a_preamble_comment_stays_but_a_glued_comment_moves() {
         let text = "; January's journal\n2025-02-01 * A\n    ; glean-id: x\n    a  $1\n    b\n\n; about B\n2025-01-05 * B\n    a  $1\n    b\n";
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let b = blocks_of(&lines);
+        let b = blocks_of(text);
         assert_eq!(b.len(), 2);
-        assert_eq!(b[0].start, 1, "the preamble is not the first block's");
-        assert_eq!(b[1].start, 6, "the comment glued to B is B's");
+        assert!(!block_text(text, &b[0]).contains("; January's journal"), "the preamble is not the first block's");
+        assert!(block_text(text, &b[1]).starts_with("; about B\n"), "the comment glued to B is B's");
         assert!(b[0].has_id && !b[1].has_id);
     }
 
@@ -485,9 +453,8 @@ mod tests {
     #[test]
     fn crlf_blocks_keep_their_bytes() {
         let text = "2025-02-01 * A\r\n    a  $1\r\n    b\r\n\r\n2025-01-05 * B\r\n    a  $1\r\n    b\r\n";
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let b = blocks_of(&lines);
-        assert_eq!(block_text(&lines, &b[0]), "2025-02-01 * A\r\n    a  $1\r\n    b\r\n");
+        let b = blocks_of(text);
+        assert_eq!(block_text(text, &b[0]), "2025-02-01 * A\r\n    a  $1\r\n    b\r\n");
         assert_eq!(remove_blocks(text, &[(b[0].start, b[0].end)]), "2025-01-05 * B\r\n    a  $1\r\n    b\r\n");
     }
 }

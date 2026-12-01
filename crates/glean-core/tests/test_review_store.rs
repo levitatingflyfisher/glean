@@ -295,18 +295,18 @@ fn a_jr_3_categorize_never_rewrites_a_payee() {
     let mut store = GleanStore::from_dir(dir.path()).unwrap();
     let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
 
-    let err = store
+    // Flagless header with ` ! ` in payee (`GL-06`): inserts `*` after date and
+    // preserves `Hey ! You Cafe` verbatim while recategorizing.
+    let summary = store
         .recategorize_many(&[tx_id], "expenses:food:groceries")
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(summary.recategorized, 1);
+    let after = fs::read_to_string(&journal_path).unwrap();
     assert!(
-        format!("{err}").contains("neither"),
-        "a flagless header is the neither-flag case, whatever its payee says; got {err:?}"
+        after.starts_with("2026-03-05 * Hey ! You Cafe\n"),
+        "payee must survive byte-for-byte; got:\n{after}"
     );
-    assert_eq!(
-        fs::read_to_string(&journal_path).unwrap(),
-        BANG_PAYEE_JOURNAL,
-        "the payee is user/statement data — glean must not rewrite a byte of it"
-    );
+    assert!(after.contains("expenses:food:groceries"));
 }
 
 #[test]
@@ -314,14 +314,13 @@ fn a_jr_3_failed_categorize_leaves_the_journal_untouched() {
     let (dir, journal_path) = store_with(FLAGLESS_JOURNAL);
     let mut store = GleanStore::from_dir(dir.path()).unwrap();
     let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+    let missing_id: uuid::Uuid = "99999999-9999-4999-8999-999999999999".parse().unwrap();
 
+    // Batch with one valid id and one unknown id must fail atomically with nothing written.
     let err = store
-        .recategorize_many(&[tx_id], "expenses:food:groceries")
+        .recategorize_many(&[tx_id, missing_id], "expenses:food:groceries")
         .unwrap_err();
-    assert!(
-        format!("{err}").contains("neither"),
-        "expected the neither-flag error, got {err:?}"
-    );
+    assert!(format!("{err}").contains("not found"), "got {err:?}");
     assert_eq!(
         fs::read_to_string(&journal_path).unwrap(),
         FLAGLESS_JOURNAL,
@@ -329,31 +328,33 @@ fn a_jr_3_failed_categorize_leaves_the_journal_untouched() {
     );
 }
 
-/// The composed move-and-review must be reachable from outside `glean-core`.
-/// `recategorize_many` used it, but the CLI's review loop and the TUI reached
-/// for `recategorize_posting` + `mark_reviewed` instead — two journal writes,
-/// so a header the flip rejects left the account change on disk while the user
-/// was told the operation failed. Report id `A:A-JR-3` (Repro B), still live at
-/// `glean-cli/src/cli/review.rs` and `glean-cli/src/tui/app.rs` until this
-/// method went public. Byte-equality is the whole assertion: it fails if either
-/// half of the pair landed.
 #[test]
 fn a_jr_3_recategorize_and_review_is_all_or_nothing() {
     let (dir, journal_path) = store_with(FLAGLESS_JOURNAL);
     let mut store = GleanStore::from_dir(dir.path()).unwrap();
     let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
 
+    // Composed edit with an invalid tag must reject before writing account or flag.
     let err = store
-        .recategorize_and_review(tx_id, "expenses:uncategorized", "expenses:food:groceries")
+        .apply_transaction_edits(
+            &[glean_core::store::TransactionEdit {
+                tx_id,
+                replace_account: Some((
+                    "expenses:uncategorized".into(),
+                    "expenses:food:groceries".into(),
+                )),
+                set_reviewed: Some(true),
+                add_tags: vec!["bad tag without colon".into()],
+                ..Default::default()
+            }],
+            None,
+        )
         .unwrap_err();
-    assert!(
-        format!("{err}").contains("neither"),
-        "expected the neither-flag error, got {err:?}"
-    );
+    assert!(format!("{err}").contains("separator"), "got {err:?}");
     assert_eq!(
         fs::read_to_string(&journal_path).unwrap(),
         FLAGLESS_JOURNAL,
-        "a move-and-review that reports failure must leave the journal byte-identical"
+        "a composed edit that fails validation must leave the journal byte-identical"
     );
 }
 

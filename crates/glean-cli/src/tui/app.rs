@@ -51,20 +51,22 @@ impl Screen {
 }
 
 impl Screen {
-    /// Why the basis switch does not change this screen, in plain words —
-    /// the desktop's own reasons (`basis.ts` FIXED) — or `None` where it does.
-    pub fn basis_note(self) -> Option<&'static str> {
+    /// Canonical basis surface classification shared with desktop and CLI (`GL-12`).
+    pub fn basis_surface(self) -> glean_core::scope::BasisSurface {
+        use glean_core::scope::BasisSurface;
         match self {
-            Screen::Dashboard | Screen::Analytics => None,
-            Screen::Budget => Some("Envelopes always count money as paid: they hold money you have."),
-            Screen::Transactions | Screen::Review | Screen::Import => {
-                Some("A register lists each transaction as it was paid.")
-            }
-            Screen::Accounts => Some("Balances and net worth are the same either way, so counting doesn't apply here."),
-            Screen::Tithing => Some(
-                "Tithing follows [tithing] in glean.toml — the income and giving accounts it names — so it is the same whichever way spending is counted.",
-            ),
+            Screen::Dashboard | Screen::Analytics => BasisSurface::Flows,
+            Screen::Budget => BasisSurface::Envelopes,
+            Screen::Transactions | Screen::Review | Screen::Import => BasisSurface::Register,
+            Screen::Accounts => BasisSurface::Balances,
+            Screen::Tithing => BasisSurface::Tithing,
         }
+    }
+
+    /// Why the basis switch does not change this screen, sourced from
+    /// `glean_core::scope::BasisSurface::fixed_policy`, or `None` where it does.
+    pub fn basis_note(self) -> Option<&'static str> {
+        self.basis_surface().fixed_policy().map(|p| p.reason)
     }
 }
 
@@ -122,10 +124,7 @@ impl Period {
 
 /// The basis in a word or two, for the header.
 fn short_basis(b: glean_core::store::Basis) -> &'static str {
-    match b {
-        glean_core::store::Basis::Paid => "As paid",
-        glean_core::store::Basis::Spread => "Spread out",
-    }
+    b.short_label()
 }
 
 // ── InputMode ─────────────────────────────────────────────────────────────────
@@ -613,16 +612,14 @@ impl App {
                 self.visible_transactions()
                     .get(self.selected_idx)
                     .and_then(|tx| {
-                        tx.postings.iter()
-                            .find(|p| p.account.ends_with(":uncategorized"))
+                        tx.primary_category_leg()
                             .map(|p| (tx.id, p.account.clone()))
                     })
             }
             Screen::Review => {
                 self.unreviewed.get(self.review_idx)
                     .and_then(|tx| {
-                        tx.postings.iter()
-                            .find(|p| p.account.ends_with(":uncategorized"))
+                        tx.primary_category_leg()
                             .map(|p| (tx.id, p.account.clone()))
                     })
             }

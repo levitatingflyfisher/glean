@@ -1551,12 +1551,21 @@ fn undo_batch_takes_a_unique_prefix_like_git() {
 fn an_ambiguous_batch_prefix_lists_the_matches_and_changes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let (dir, id) = imported(tmp.path());
-    // A second history entry whose id shares the first 8 characters.
-    let sidecar = dir.join(".glean").join("import_batches.jsonl");
-    let text = std::fs::read_to_string(&sidecar).unwrap();
+    // A second batch in the journals whose id shares the first 8 characters.
     let twin_id = format!("{}{}", &id[..8], "-0000-4000-a000-000000000000");
-    let twin = text.lines().next().unwrap().replace(&id, &twin_id);
-    std::fs::write(&sidecar, format!("{text}{twin}\n")).unwrap();
+    let twin_journal = dir.join("2026/05-may.journal");
+    std::fs::create_dir_all(twin_journal.parent().unwrap()).unwrap();
+    std::fs::write(
+        &twin_journal,
+        format!(
+            "2026-05-01 ! Twin Batch\n\
+             \x20   ; glean-id: 99999999-9999-4999-8999-999999999999\n\
+             \x20   ; glean-import-batch: {twin_id}\n\
+             \x20   expenses:food:groceries   $10.00\n\
+             \x20   assets:checking:chase    -$10.00\n"
+        ),
+    )
+    .unwrap();
     let before = owned(&dir);
 
     let out = glean().args(["undo", "--batch", &id[..8], "--dir", dir.to_str().unwrap()]).output().unwrap();

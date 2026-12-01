@@ -3,7 +3,7 @@ import * as api from '../api';
 import SplitModal from '../components/SplitModal';
 import ActionError from '../components/ActionError';
 import { SavedTags, useTagEdits, AddTagButton } from '../components/SavedTags';
-import { primaryPosting, transferView, internalTarget, householdDisplay, matchesQuery } from '../helpers';
+import { primaryPosting, householdTransfer, internalTarget, householdDisplay, matchesQuery } from '../helpers';
 import { useBusy } from '../hooks/useBusy';
 import ScopeBar from '../components/ScopeBar';
 import BulkBar from '../components/BulkBar';
@@ -235,7 +235,7 @@ export default function Transactions(props: Props) {
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir }>({ key: 'date', dir: 'descending' });
   // What the Category column shows, so it sorts by the words on screen.
   const categoryText = (tx: Transaction): string => {
-    const xfer = transferView(tx);
+    const xfer = householdTransfer(tx.household);
     if (xfer) return xfer.internal ? xfer.from : `${xfer.from} ${xfer.to}`;
     const p = primaryPosting(tx);
     return p ? (isCategory(p.account) ? categoryName(p.account) : p.account) : '';
@@ -648,7 +648,7 @@ export default function Transactions(props: Props) {
         <tbody>
           {displayed.map((tx, idx) => {
             const p = primaryPosting(tx);
-            const xfer = transferView(tx);
+            const xfer = householdTransfer(tx.household);
             // Money in +, money out −, a transfer unsigned — computed in Rust.
             const money = householdDisplay(tx.household);
             const tags = tagsOf(tx);

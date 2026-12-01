@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import * as api from '../api';
-import { mergeTags, primaryPosting, tagValidationError } from '../helpers';
+import { mergeTags, primaryPosting } from '../helpers';
 import { BUSY_DECLINED } from './useBusy';
 import { useUndo } from '../undo';
-import { amazonCategoryToAccount } from '../amazon_categories';
+import { amazonCategoryToAccount, setAmazonCategoryMap } from '../amazon_categories';
 import type { AmazonOrder, Transaction } from '../types';
 
 /** `acting`'s value while a bulk command is the one running. Not a tx id. */
@@ -67,6 +67,14 @@ export function useReviewActions({ rows, reload, run }: {
   // selection the user just built, so the retry is one click.
   const [bulkError, setBulkError]   = useState<string | null>(null);
   const [bulkStatus, setBulkStatus] = useState<{ text: string; undoId: string | null } | null>(null);
+
+  useEffect(() => {
+    const fn = Object.prototype.hasOwnProperty.call(api, 'getAmazonCategoryMap')
+      ? api.getAmazonCategoryMap
+      : undefined;
+    if (typeof fn !== 'function') return;
+    fn().then(setAmazonCategoryMap).catch(() => {});
+  }, []);
 
   function setSessionTag(v: string) {
     setSessionTagState(v);
@@ -139,20 +147,29 @@ export function useReviewActions({ rows, reload, run }: {
     if (old === next) return true;
     setActionError(null);
     const tags = live.reviewed ? [] : approvalTags(extra);
-    // Validated BEFORE the first write: nothing validates what sits in
-    // localStorage, and a bad tag must not land a written row then complain.
-    for (const t of tags) {
-      const err = tagValidationError(t);
-      if (err) { setActionError(err); return false; }
-    }
     setDeclined(null);
     let ok = false;
     const outcome = await run(async () => {
       setActing(tx.id);
       try {
-        if (live.reviewed) await api.recategorize(tx.id, old, next);
-        else               await api.recategorizeAndReview(tx.id, old, next);
-        if (tags.length) await api.addTags(tx.id, tags);
+        const applyEdits = Object.prototype.hasOwnProperty.call(api, 'applyTransactionEdits')
+          ? api.applyTransactionEdits
+          : undefined;
+        if (tags.length > 0 && typeof applyEdits === 'function') {
+          // Single atomic journal rewrite + single `.glean/undo/` entry (`GL-06`).
+          // Rust validates every tag before touching any journal file.
+          await applyEdits([{
+            tx_id: tx.id,
+            replace_account: [old, next],
+            set_reviewed: live.reviewed ? undefined : true,
+            add_tags: tags,
+          }]);
+        } else if (live.reviewed) {
+          await api.recategorize(tx.id, old, next);
+        } else {
+          await api.recategorizeAndReview(tx.id, old, next);
+          if (tags.length) await api.addTags(tx.id, tags);
+        }
         ok = true;
         // A payee that repeats is worth a rule for future imports.
         const repeats = rows.filter(t => t.id !== tx.id && t.payee === live.payee).length;
@@ -228,13 +245,11 @@ export function useReviewActions({ rows, reload, run }: {
   async function bulkAddTag(ids: string[], tag: string): Promise<boolean> {
     const t = tag.trim();
     if (ids.length === 0 || !t) return false;
-    const err = tagValidationError(t);
-    if (err) { setBulkError(`${err} — a tag is key:value with no spaces, e.g. trip:alps`); return false; }
     return bulk(async () => {
-      // One write for the selection, one step in the undo history.
+      // One write for the selection, one step in the undo history; Rust validates tags.
       const n = await api.addTagsMany(ids, [t]);
       return `Tagged ${n} transaction${n === 1 ? '' : 's'} ${t}.`;
-    }, 'Nothing was tagged — fix and retry');
+    }, 'Nothing was tagged - fix and retry');
   }
 
   async function bulk(fn: () => Promise<string>, failPrefix: string): Promise<boolean> {

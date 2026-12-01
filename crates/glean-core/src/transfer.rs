@@ -1,19 +1,23 @@
 use crate::{
-    db::queries::get_journal_file,
     error::{GleanError, Result},
     importer::{
         builder::{custom_parser_account, institution_account},
         detector::Institution,
     },
-    journal_rewriter::{replace_posting_account, set_transaction_comment, void_transaction},
-    models::{config::GleanConfig, transaction::Transaction},
+    index::LedgerIndex,
+    journal_rewriter::{
+        replace_posting_account_with_key, set_transaction_comment_with_key,
+        void_transaction_with_key,
+    },
+    models::{account_catalog::in_tree, config::GleanConfig, transaction::Transaction},
+    parser::journal::derived_id_key,
 };
 use crate::store::{GleanStore, JournalEdit};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
-use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use uuid::Uuid;
 
 /// A detected transfer pair: one movement recorded twice — two transactions
@@ -55,121 +59,61 @@ pub struct TransferPair {
 /// exactly that shape: a batch of equal, round-number opening balances on one
 /// date. The test is now an allow-list. A bare `assets` / `liabilities` with no
 /// colon counts as inside the tree, consistent with `A:A-DB-4`.
-pub fn detect_transfers(conn: &Connection, year: i32, window_days: u32) -> Result<Vec<TransferPair>> {
-    let year_str = year.to_string();
-
-    let mut stmt = conn.prepare(
-        "SELECT t.id, t.date, t.journal_file, t.import_file, t.import_source
-         FROM transactions t
-         WHERE strftime('%Y', t.date) = ?1
-           AND t.transfer_pair IS NULL
-           AND NOT EXISTS (
-               SELECT 1 FROM postings p
-               WHERE p.transaction_id = t.id
-                 AND NOT (p.account = 'assets'      OR p.account LIKE 'assets:%'
-                       OR p.account = 'liabilities' OR p.account LIKE 'liabilities:%')
-           )
-         ORDER BY t.date",
-    )?;
-
-    /// One row of the candidate query, read before the statement borrow is
-    /// released and the postings of each candidate are fetched.
-    struct Row {
-        id: String,
-        date: String,
-        journal_file: String,
-        import_file: Option<String>,
-        import_source: Option<String>,
-    }
-
-    let rows: Vec<Row> = stmt
-        .query_map(params![year_str], |row| {
-            Ok(Row {
-                id: row.get(0)?,
-                date: row.get(1)?,
-                journal_file: row.get(2)?,
-                import_file: row.get(3)?,
-                import_source: row.get(4)?,
-            })
-        })?
-        .filter_map(|r| r.ok())
-        .collect();
-
+pub fn detect_transfers(index: &LedgerIndex, year: i32, window_days: u32) -> Result<Vec<TransferPair>> {
     struct Candidate {
         id: Uuid,
         date: NaiveDate,
         journal_file: String,
         positive_sum: Decimal,
-        /// Accounts holding the positive (debit) side of this transaction.
         positive_accounts: BTreeSet<String>,
-        /// Accounts holding the negative (credit) side of this transaction.
         negative_accounts: BTreeSet<String>,
-        /// Where this block came from: `glean-import-file`, falling back to
-        /// `glean-import-source` when there is no file tag, `None` when the
-        /// transaction carries neither (hand-written).
         import_key: Option<String>,
     }
 
-    /// `import_file` if it is a non-empty string, else `import_source` if it is,
-    /// else `None`. The empty string counts as unset on both — the cache writes
-    /// `NULL`, but the columns are plain `TEXT` and the parser path could deposit
-    /// `""` from a bare `; glean-import-file:` line, which names no file.
-    fn import_key(import_file: Option<String>, import_source: Option<String>) -> Option<String> {
+    fn import_key(import_file: Option<&str>, import_source: Option<&str>) -> Option<String> {
         import_file
             .filter(|s| !s.is_empty())
             .or_else(|| import_source.filter(|s| !s.is_empty()))
+            .map(|s| s.to_string())
     }
 
-    let mut pstmt =
-        conn.prepare("SELECT account, amount FROM postings WHERE transaction_id = ?1")?;
-
     let mut candidates: Vec<Candidate> = Vec::new();
-    for row in rows {
-        let Row { id: id_str, date: date_str, journal_file, import_file, import_source } = row;
-        let id = match id_str.parse::<Uuid>() {
-            Ok(u) => u,
-            Err(_) => continue,
-        };
-        let date = match NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-
-        // Sum of positive postings = the "amount" of this transfer leg; the
-        // accounts on each side are what identifies two blocks as the same
-        // movement (C:C-08).
-        let postings: Vec<(String, Decimal)> = pstmt
-            .query_map(params![id_str], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .filter_map(|r| r.ok())
-            .filter_map(|(acct, amt)| amt.parse::<Decimal>().ok().map(|d| (acct, d)))
-            .collect();
+    for (tx_idx, tx) in index.transactions.iter().enumerate() {
+        if tx.date.year() != year || tx.transfer_pair.is_some() {
+            continue;
+        }
+        let postings = index.postings_of(tx_idx);
+        let all_balance_sheet = postings.iter().all(|p| {
+            let name = index.account_name(p.account_id);
+            in_tree(name, "assets") || in_tree(name, "liabilities")
+        });
+        if !all_balance_sheet {
+            continue;
+        }
 
         let mut positive_sum = Decimal::ZERO;
         let mut positive_accounts = BTreeSet::new();
         let mut negative_accounts = BTreeSet::new();
-        for (account, amount) in postings {
-            if amount > Decimal::ZERO {
-                positive_sum += amount;
-                positive_accounts.insert(account);
-            } else if amount < Decimal::ZERO {
-                negative_accounts.insert(account);
+        for p in postings {
+            let acct = index.account_name(p.account_id);
+            if p.amount > Decimal::ZERO {
+                positive_sum += p.amount;
+                positive_accounts.insert(acct.to_string());
+            } else if p.amount < Decimal::ZERO {
+                negative_accounts.insert(acct.to_string());
             }
         }
-
-        if positive_sum == Decimal::ZERO {
-            continue; // skip transactions with no positive postings
+        if positive_sum.is_zero() {
+            continue;
         }
-
         candidates.push(Candidate {
-            id,
-            date,
-            journal_file,
+            id: tx.id,
+            date: tx.date,
+            journal_file: tx.journal_file.clone(),
             positive_sum,
             positive_accounts,
             negative_accounts,
-            import_key: import_key(import_file, import_source),
+            import_key: import_key(tx.import_file.as_deref(), tx.import_source.as_deref()),
         });
     }
 
@@ -245,38 +189,13 @@ pub fn detect_transfers(conn: &Connection, year: i32, window_days: u32) -> Resul
     Ok(pairs)
 }
 
-/// The `glean-transfer-pair` uuid already on `tx_id`, or `None` when it is
-/// unlinked. Errors if `tx_id` is not in the cache.
-fn existing_transfer_pair(conn: &Connection, tx_id: Uuid) -> Result<Option<String>> {
-    let pair: Option<String> = conn.query_row(
-        "SELECT transfer_pair FROM transactions WHERE id = ?1",
-        params![tx_id.to_string()],
-        |row| row.get(0),
-    )?;
-    Ok(pair.filter(|s| !s.is_empty()))
+fn existing_transfer_pair(index: &LedgerIndex, tx_id: Uuid) -> Result<Option<String>> {
+    let tx = index
+        .get_transaction(tx_id)
+        .ok_or_else(|| GleanError::NotFound(format!("Transaction {} not found", tx_id)))?;
+    Ok(tx.transfer_pair.map(|u| u.to_string()))
 }
 
-/// Link two transactions as a transfer pair:
-/// 1. Rewrite both journal files with `; glean-transfer-pair: <uuid>`.
-/// 2. Update the SQLite cache.
-///
-/// Report `C:C-09`: this used to validate nothing. `link_transfer(a, a)`
-/// returned `Ok(())` and left a pair uuid on a transaction no other transaction
-/// shares — a permanent one-legged "transfer" in the plain-text journal, which
-/// VISION.md calls the single source of truth. Re-linking an already-paired
-/// transaction likewise overwrote its tag with no warning, orphaning its former
-/// partner; there is no unlink, so either mistake could only be corrected by
-/// hand-editing the file. Both are refused now, before anything is written.
-///
-/// WP-31: both journals now go through `GleanStore`'s write primitive as a
-/// single all-or-nothing rewrite. The comment above this function used to
-/// concede an "irreducible window" between the two renames, in which journal A
-/// carried the pair uuid and journal B did not. It was not irreducible — it was
-/// the cost of transforming each file just before writing it. Both transforms
-/// now run in memory first, so a rewrite B refuses leaves A untouched. The
-/// remaining window is two atomic renames under one lock: a crash between them
-/// can still leave a half-linked pair, which is cosmetic and re-linkable, but a
-/// *refusal* can no longer leave anything behind at all.
 pub fn link_transfer(store: &mut GleanStore, tx_a_id: Uuid, tx_b_id: Uuid) -> Result<()> {
     if tx_a_id == tx_b_id {
         return Err(GleanError::ValidationError(
@@ -284,13 +203,11 @@ pub fn link_transfer(store: &mut GleanStore, tx_a_id: Uuid, tx_b_id: Uuid) -> Re
         ));
     }
 
-    let journal_a = get_journal_file(store.conn(), tx_a_id)?;
-    let journal_b = get_journal_file(store.conn(), tx_b_id)?;
+    let journal_a = store.index().get_journal_file(tx_a_id)?;
+    let journal_b = store.index().get_journal_file(tx_b_id)?;
 
-    // Refuse, rather than silently re-pair: the former partner would be left
-    // holding a pair uuid nothing else shares.
     for id in [tx_a_id, tx_b_id] {
-        if let Some(existing) = existing_transfer_pair(store.conn(), id)? {
+        if let Some(existing) = existing_transfer_pair(store.index(), id)? {
             return Err(GleanError::ValidationError(format!(
                 "transaction {id} is already part of transfer pair {existing}"
             )));
@@ -300,27 +217,24 @@ pub fn link_transfer(store: &mut GleanStore, tx_a_id: Uuid, tx_b_id: Uuid) -> Re
     let pair_uuid = Uuid::new_v4();
     let pair_str = pair_uuid.to_string();
 
-    let (a_tag, b_tag) = (pair_str.clone(), pair_str.clone());
+    let key_a = derived_id_key(Path::new(&journal_a), store.journal_dir_path());
+    let key_b = derived_id_key(Path::new(&journal_b), store.journal_dir_path());
+    let (a_tag, b_tag, ja_path, jb_path) = (
+        pair_str.clone(),
+        pair_str.clone(),
+        journal_a.clone(),
+        journal_b.clone(),
+    );
     store.rewrite_journals(vec![
         JournalEdit::new(&journal_a).then(move |text| {
-            set_transaction_comment(text, tx_a_id, "glean-transfer-pair", &a_tag)
+            set_transaction_comment_with_key(text, tx_a_id, "glean-transfer-pair", &a_tag, &ja_path, &key_a)
         }),
         JournalEdit::new(&journal_b).then(move |text| {
-            set_transaction_comment(text, tx_b_id, "glean-transfer-pair", &b_tag)
+            set_transaction_comment_with_key(text, tx_b_id, "glean-transfer-pair", &b_tag, &jb_path, &key_b)
         }),
     ])?;
 
-    // Update SQLite cache
-    store.conn().execute(
-        "UPDATE transactions SET transfer_pair = ?1 WHERE id = ?2",
-        params![pair_str, tx_a_id.to_string()],
-    )?;
-    store.conn().execute(
-        "UPDATE transactions SET transfer_pair = ?1 WHERE id = ?2",
-        params![pair_str, tx_b_id.to_string()],
-    )?;
-
-    Ok(())
+    store.rebuild_cache()
 }
 
 // ── duplicates ───────────────────────────────────────────────────────────────
@@ -492,7 +406,7 @@ fn decide(
 /// at import time and suppresses rows before they are written — it is
 /// out of scope here, which surfaces candidates and never writes.
 pub fn detect_duplicates(store: &GleanStore, year: i32, window_days: u32) -> Result<Vec<DuplicatePair>> {
-    let conn = store.conn();
+    let index = store.index();
     let config = store.get_config();
     let prec = &config.void.keep_precedence;
     let all = store.export_transactions(Some(year), None)?;
@@ -500,8 +414,7 @@ pub fn detect_duplicates(store: &GleanStore, year: i32, window_days: u32) -> Res
     let mut out = Vec::new();
     let mut used: HashSet<Uuid> = HashSet::new();
 
-    // (a) both sides categorized — the existing detector's pairs.
-    for p in detect_transfers(conn, year, window_days)? {
+    for p in detect_transfers(index, year, window_days)? {
         let (Some(ta), Some(tb)) = (by_id.get(&p.tx_a_id), by_id.get(&p.tx_b_id)) else {
             continue;
         };
@@ -649,7 +562,7 @@ fn duplicate_edits(
     let recat = match &pair.survivor_recat {
         None => None,
         Some(to) => {
-            let journal_k = get_journal_file(store.conn(), pair.keep)?;
+            let journal_k = store.index().get_journal_file(pair.keep)?;
             let keep_tx = all.iter().find(|t| t.id == pair.keep).ok_or_else(|| {
                 GleanError::NotFound(format!("transaction {} not found", pair.keep))
             })?;
@@ -667,25 +580,25 @@ fn duplicate_edits(
         }
     };
 
-    // The marker is the audit trail for the *whole* write. `glean unvoid`
-    // uncomments the block it names and nothing else, so when this write also
-    // moved the survivor's offset, the move is recorded here — one free-text
-    // line — or the person undoing has no record that it happened.
     let reason = match &recat {
         Some((_, from, to)) => {
             format!("duplicate of {}; survivor offset {from} -> {to}", pair.keep)
         }
         None => format!("duplicate of {}", pair.keep),
     };
-    let journal_v = get_journal_file(store.conn(), pair.void)?;
+    let journal_v = store.index().get_journal_file(pair.void)?;
+    let key_v = derived_id_key(Path::new(&journal_v), store.journal_dir_path());
     let (vid, jv) = (pair.void, journal_v.clone());
     let mut edits = vec![JournalEdit::new(&journal_v)
-        .then(move |t| void_transaction(t, vid, date, &reason, &jv))];
+        .then(move |t| void_transaction_with_key(t, vid, date, &reason, &jv, &key_v))];
 
     if let Some((journal_k, from, to)) = recat {
         let kid = pair.keep;
+        let key_k = derived_id_key(Path::new(&journal_k), store.journal_dir_path());
+        let jk = journal_k.clone();
         edits.push(
-            JournalEdit::new(&journal_k).then(move |t| replace_posting_account(t, kid, &from, &to)),
+            JournalEdit::new(&journal_k)
+                .then(move |t| replace_posting_account_with_key(t, kid, &from, &to, &jk, &key_k)),
         );
     }
     Ok(edits)

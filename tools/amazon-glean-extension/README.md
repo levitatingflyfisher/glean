@@ -91,9 +91,8 @@ amazon-glean-extension/
 ├── lib/
 │   ├── scraper.js      # Pure DOM → orders parsing
 │   ├── enricher.js     # /order-details and /dp fetchers, category cache
-│   ├── csv.js          # CSV emitter (Items report column set)
-│   ├── jsonl.js        # JSONL emitter (Glean sidecar format)
-│   └── categories.js   # Optional Amazon → hledger account mapping
+│   ├── csv.js          # CSV emitter (raw scraped fields)
+│   └── jsonl.js        # JSONL emitter (Glean sidecar format)
 ├── icons/              # 16/32/48/128 PNG icons
 └── LICENSE             # MIT
 ```

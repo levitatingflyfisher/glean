@@ -10,6 +10,11 @@ use state::AppState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "android")]
+    glean_core::dir_lock::set_default_lock_policy(
+        glean_core::dir_lock::LockPolicy::AdvisoryOrInProcess,
+    );
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -40,6 +45,7 @@ pub fn run() {
             recategorize_and_review,
             bulk_recategorize,
             recategorize_with_tags,
+            apply_transaction_edits,
             split_transaction,
             add_tags,
             add_tags_many,
@@ -75,6 +81,10 @@ pub fn run() {
             import_amazon_orders,
             find_amazon_matches,
             list_amazon_orders_count,
+            get_amazon_category_map,
+            category_creep,
+            category_tree,
+            typical_savings_totals,
             add_transaction,
             get_config,
             update_config,
@@ -124,6 +134,7 @@ pub fn run() {
             net_worth_trend,
             default_report_months,
             spending_pace,
+            mobile::submit_shared_file,
             mobile::import_shared_file,
             mobile::get_mobile_journal_places,
             mobile::choose_mobile_journal_dir,

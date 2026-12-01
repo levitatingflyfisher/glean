@@ -1,17 +1,16 @@
 use crate::{
     error::Result,
     importer::paystub::PAYSTUB_SOURCE_PREFIX,
+    index::LedgerIndex,
     journal_rewriter::find_voided,
     models::transaction::Transaction,
     parser::journal::parse_journal_str,
     store::collect_journal_files,
 };
-use std::path::Path;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use rusqlite::Connection;
 use std::collections::HashSet;
-use std::str::FromStr;
+use std::path::Path;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -67,26 +66,24 @@ fn differing_source(incoming: Option<&str>, existing: &str) -> Option<String> {
 /// a stub imported *before* the statement makes the later deposit a
 /// duplicate of its net leg instead of new money counted twice.
 pub fn find_duplicates(
-    conn: &Connection,
+    index: &LedgerIndex,
     candidates: &[Transaction],
     institution_account: &str,
     paystub_window_days: u32,
     own_statement_only: bool,
 ) -> Result<Vec<DuplicateInfo>> {
-    find_duplicates_seeded(conn, candidates, institution_account, paystub_window_days, own_statement_only, HashSet::new())
+    find_duplicates_seeded(
+        index,
+        candidates,
+        institution_account,
+        paystub_window_days,
+        own_statement_only,
+        HashSet::new(),
+    )
 }
 
-/// [`find_duplicates`] with some ledger rows already claimed.
-///
-/// A batch import re-checks a file's *new* rows just before committing it,
-/// against a ledger that now holds the batch's earlier files. Those new rows
-/// are what is left after the preview paired the file's other rows with
-/// ledger rows; a re-check that forgot those pairings would hand the same
-/// ledger rows out a second time and drop a genuine repeat (one fare in the
-/// ledger, two on the statement: the second is real). `consumed` carries the
-/// preview's pairings in, so only rows the batch itself added can match.
 pub fn find_duplicates_seeded(
-    conn: &Connection,
+    index: &LedgerIndex,
     candidates: &[Transaction],
     institution_account: &str,
     paystub_window_days: u32,
@@ -94,43 +91,31 @@ pub fn find_duplicates_seeded(
     mut consumed: HashSet<Uuid>,
 ) -> Result<Vec<DuplicateInfo>> {
     let mut duplicates = Vec::new();
-    // Existing ledger rows already claimed as the original of a duplicate.
-    // One account is in play for the whole call — `institution_account` — so the
-    // id alone identifies a claimed row.
 
     for (idx, candidate) in candidates.iter().enumerate() {
-        // Match ONLY on the leg this import books to. The same real transaction
-        // always lands on the same institution account, but the other leg is a
-        // category — and categories are SHARED across institutions, so matching
-        // on one causes false cross-account duplicates once rules have run (two
-        // cards both tagged expenses:food:groceries), not just the
-        // `:uncategorized` offset.
-        //
-        // Report `B:B-03`: this used to be a prefix test for
-        // `assets:`/`liabilities:`, which had it both ways. A rule pointing a
-        // payee at a card account (`liabilities:credit:amex`) put the
-        // *categorized* leg back in scope — categorization runs before dedup —
-        // so a genuinely new statement row was skipped as a duplicate of an
-        // unrelated charge on that card. And an `[import.accounts]` value
-        // outside those two trees matched no leg at all, silently disabling
-        // dedup for that institution (`validate_import_accounts` now rejects
-        // that mapping at load, per standing decision C2; naming the account
-        // here closes the other half).
-        let Some(posting) = candidate.postings.iter().find(|p| p.account == institution_account)
+        let Some(posting) = candidate
+            .postings
+            .iter()
+            .find(|p| p.account == institution_account)
         else {
             continue;
         };
         if let Some(info) = find_matching_transaction(
-            conn, &candidate.date, &posting.account, posting.amount, paystub_window_days,
-            own_statement_only.then_some(candidate.import_source.as_deref()), &consumed,
-        )? {
+            index,
+            &candidate.date,
+            &posting.account,
+            posting.amount,
+            paystub_window_days,
+            own_statement_only.then_some(candidate.import_source.as_deref()),
+            &consumed,
+        ) {
             consumed.insert(info.0);
             duplicates.push(DuplicateInfo {
                 candidate_index: idx,
-                existing_id:     info.0,
-                existing_date:   info.1,
-                existing_payee:  info.2,
-                voided:          false,
+                existing_id: info.0,
+                existing_date: info.1,
+                existing_payee: info.2,
+                voided: false,
                 existing_source: differing_source(candidate.import_source.as_deref(), &info.3),
             });
         }
@@ -140,78 +125,61 @@ pub fn find_duplicates_seeded(
 }
 
 fn find_matching_transaction(
-    conn: &Connection,
+    index: &LedgerIndex,
     date: &NaiveDate,
     account: &str,
     amount: Decimal,
     paystub_window_days: u32,
-    // `Some(incoming source)` when `own_statement_only` applies to this account.
     own_only: Option<Option<&str>>,
     consumed: &HashSet<Uuid>,
-) -> Result<Option<(Uuid, NaiveDate, String, String)>> {
-    let date_str = date.format("%Y-%m-%d").to_string();
-    // ±1 day for a statement row; a paystub's net leg up to its own window.
+) -> Option<(Uuid, NaiveDate, String, String)> {
     let reach = paystub_window_days.max(1);
-    // Fetch transactions with a posting on this exact account within ±1 day.
-    // Never CAST amounts — fetch as TEXT and compare in Rust.
-    //
-    // Order by distance from the candidate date so an EXACT-date row is consumed
-    // before any ±1-day neighbour. Without this, identical-amount charges on
-    // consecutive days (e.g. a $3100 transfer on 09-30/10-01/10-02) let each
-    // candidate steal a neighbour's exact match, stranding one as a spurious "new"
-    // charge → double-count. (t.date, t.id break ties deterministically.)
-    let sql = "
-        SELECT t.id, t.date, t.payee, p.amount, COALESCE(t.import_source, '')
-        FROM transactions t
-        JOIN postings p ON p.transaction_id = t.id
-        WHERE p.account = ?1
-          AND t.date BETWEEN date(?2, ?3) AND date(?2, ?4)
-        ORDER BY ABS(julianday(t.date) - julianday(?2)), t.date, t.id
-    ";
+    let &acct_id = index.account_ids.get(account)?;
 
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(
-        rusqlite::params![account, date_str, format!("-{reach} day"), format!("+{reach} day")],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        },
-    )?;
-
-    for row in rows {
-        let (id_str, row_date_str, payee, amt_str, source) = row?;
-        let Ok(row_date) = NaiveDate::parse_from_str(&row_date_str, "%Y-%m-%d") else { continue };
-        if let Some(incoming) = own_only {
-            if !source_may_match(true, incoming, &source) { continue; }
-        }
-        let window = if source.starts_with(PAYSTUB_SOURCE_PREFIX) { reach } else { 1 };
-        if (row_date - *date).num_days().unsigned_abs() > u64::from(window) {
+    let mut matches: Vec<(u64, NaiveDate, String, Uuid, String, String)> = Vec::new();
+    for (tx_idx, tx) in index.transactions.iter().enumerate() {
+        let dist = (tx.date - *date).num_days().unsigned_abs();
+        if dist > u64::from(reach) {
             continue;
         }
-        if let Ok(existing_amount) = Decimal::from_str(&amt_str) {
-            // Match the SIGNED amount, not the absolute value: a charge (e.g.
-            // liabilities:credit:amex -$50) and its refund (+$50) share account,
-            // magnitude, and date but move money in OPPOSITE directions — they are
-            // distinct events, never the same transaction re-imported. A true
-            // duplicate always carries the same sign on the same account.
-            if existing_amount == amount {
-                let existing_id = id_str.parse::<Uuid>().unwrap_or_else(|_| Uuid::nil());
-                // Skip existing rows already claimed by an earlier identical candidate
-                // in this same batch — that is what makes a surplus repeat import.
-                if consumed.contains(&existing_id) {
-                    continue;
-                }
-                return Ok(Some((existing_id, row_date, payee, source)));
+        let source = tx.import_source.as_deref().unwrap_or("");
+        if let Some(incoming) = own_only {
+            if !source_may_match(true, incoming, source) {
+                continue;
             }
+        }
+        let window = if source.starts_with(PAYSTUB_SOURCE_PREFIX) {
+            reach
+        } else {
+            1
+        };
+        if dist > u64::from(window) {
+            continue;
+        }
+        if consumed.contains(&tx.id) {
+            continue;
+        }
+        let has_matching_posting = index
+            .postings_of(tx_idx)
+            .iter()
+            .any(|p| p.account_id == acct_id && p.amount == amount);
+        if has_matching_posting {
+            matches.push((
+                dist,
+                tx.date,
+                tx.id.to_string(),
+                tx.id,
+                tx.payee.clone(),
+                source.to_string(),
+            ));
         }
     }
 
-    Ok(None)
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    matches
+        .into_iter()
+        .next()
+        .map(|(_, d, _, id, payee, src)| (id, d, payee, src))
 }
 
 /// Candidates (not already in `already`) that match an entry the household

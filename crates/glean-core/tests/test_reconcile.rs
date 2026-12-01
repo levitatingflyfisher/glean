@@ -419,7 +419,10 @@ fn marker_is_written_to_correct_month_file_based_on_as_of() {
     assert!(april_path.exists(), "April journal must exist after reconcile");
     let april = fs::read_to_string(&april_path).unwrap();
     assert!(april.contains("Reconciliation"), "marker must be in April file");
-    assert!(april.contains("reconciled-balance:500.00"), "balance tag must be in April file: {april}");
+    assert!(
+        april.contains("$0.00 = $500.00"),
+        "native hledger balance assertion must be in April file: {april}"
+    );
 
     // March file must be byte-for-byte unchanged.
     let march = fs::read_to_string(dir.path().join("2026/03-march.journal")).unwrap();

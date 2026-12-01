@@ -152,7 +152,13 @@ pub fn build_paystub_transaction(
 
     let postings: Vec<Posting> = postings.into_iter()
         .filter(|(_, a, _)| !a.is_zero())
-        .map(|(account, amount, tags)| Posting { account, amount, currency: "USD".into(), tags })
+        .map(|(account, amount, tags)| Posting {
+            account,
+            amount,
+            currency: "USD".into(),
+            tags,
+            balance_assertion: None,
+        })
         .collect();
     debug_assert_eq!(postings.iter().map(|p| p.amount).sum::<Decimal>(), Decimal::ZERO);
 
@@ -173,6 +179,7 @@ pub fn build_paystub_transaction(
         import_source:    Some(stub.layout.import_source().to_string()),
         import_file:      Some(source_file.to_string()),
         import_line:      Some(1),
+        import_batch:     None,
         auto_categorized: false,
         notes,
         journal_file:     String::new(),

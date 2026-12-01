@@ -1,24 +1,19 @@
-//! Import batch sidecar tracking for undo.
+//! Import batch discovery and removal (`GL-09`).
 //!
-//! After every `import_commit`, a line is appended to
-//! `<journal_dir>/.glean/import_batches.jsonl` recording the set of
-//! journal files touched, the batch UUID, and metadata needed to undo
-//! the import later. Format:
-//!
-//! ```jsonl
-//! {"batch_id":"...","committed_at":"2026-04-18T12:34:56Z","institution":"chase-checking","tx_count":27,"source_file":"/abs/path.csv","journal_files":["2026/04-april.journal"]}
-//! ```
-//!
-//! The file is append-only. Undo removes the entry by rewriting the
-//! file with the matching line filtered out.
+//! Import batches are derived directly from `; glean-import-batch:` metadata
+//! on transactions in the journals (and cross-referenced with `.glean/undo/`
+//! timestamps when available). There is no mutable `.glean/import_batches.jsonl`
+//! sidecar that can drift on `refile`, directory moves, or `undo`.
 
-use crate::error::{GleanError, Result};
-use crate::journal_rewriter::{is_header_line, strip_void_prefix, VOID_MARKER};
+use crate::error::Result;
+use crate::index::LedgerIndex;
+use crate::parser::cst::{self, apply_text_edits, JournalItem, TextEdit};
+use crate::undo::UndoInfo;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
-/// One entry in the sidecar `.glean/import_batches.jsonl` file.
-/// Mirrors the public `ImportBatch` struct but lives in the core engine.
+/// Summary of an active import batch derived from the journals.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ImportBatchEntry {
     pub batch_id:      String,
@@ -26,187 +21,198 @@ pub struct ImportBatchEntry {
     pub institution:   String,
     pub tx_count:      usize,
     pub source_file:   String,
-    /// Journal paths **relative to the journal dir**, so the record survives
-    /// the directory being moved, renamed or restored (report `B:B-24`), and
-    /// always **`/`-separated** so it survives being read on a different
-    /// platform than it was written on. `undo_import_batch` resolves them
-    /// against `GleanStore::journal_dir`; absolute paths written by older
-    /// versions still resolve.
+    /// Journal paths relative to `journal_dir` and `/`-separated.
     pub journal_files: Vec<String>,
 }
 
-/// Returns `<journal_dir>/.glean/import_batches.jsonl`.
-pub fn sidecar_path(journal_dir: &Path) -> PathBuf {
-    journal_dir.join(".glean").join("import_batches.jsonl")
+/// Normalize a journal file path to a `/`-separated path relative to `journal_dir`
+/// when inside it, or the raw path otherwise.
+pub fn relative_journal_path(journal_path: &Path, journal_dir: &Path) -> String {
+    match journal_path.strip_prefix(journal_dir) {
+        Ok(rel) => rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => journal_path.to_string_lossy().into_owned(),
+    }
 }
 
-/// Append one batch entry to the sidecar (creates the `.glean/` dir and
-/// the file if missing).
-///
-/// Not best-effort: `import_commit_full` calls this *before* it writes the
-/// journal and propagates the error (report `B:B-07`). The sidecar is what
-/// `undo_import_batch` looks the batch up by, so an import whose sidecar entry
-/// cannot be written is an import that cannot be undone — better refused than
-/// silently unrecoverable.
-pub fn append_entry(journal_dir: &Path, entry: &ImportBatchEntry) -> Result<()> {
-    let path = sidecar_path(journal_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Derive active import batches directly from `index` (live transactions carrying
+/// `; glean-import-batch:`), ordered newest-first using active `.glean/undo/`
+/// entries when present and falling back to latest transaction date.
+pub fn derive_batches_from_index(
+    index: &LedgerIndex,
+    journal_dir: &Path,
+    undo_history: &[UndoInfo],
+    limit: usize,
+) -> Vec<ImportBatchEntry> {
+    if limit == 0 {
+        return Vec::new();
     }
-    let line = serde_json::to_string(entry)
-        .map_err(|e| GleanError::ConfigError(format!("failed to serialize import batch: {e}")))?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    use std::io::Write;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")?;
-    Ok(())
-}
 
-/// Read every batch entry from the sidecar. Missing file → empty vec.
-/// Corrupt lines are skipped (the sidecar is a cache, not a source of truth).
-pub fn read_all(journal_dir: &Path) -> Result<Vec<ImportBatchEntry>> {
-    let path = sidecar_path(journal_dir);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let text = std::fs::read_to_string(&path)?;
-    let mut entries = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() { continue; }
-        if let Ok(entry) = serde_json::from_str::<ImportBatchEntry>(line) {
-            entries.push(entry);
+    // Active (non-undone) undo log entries give exact commit timestamps and
+    // commit recency order (`undo_history` is newest-first).
+    let mut undo_rank: HashMap<&str, (usize, &str)> = HashMap::new();
+    for (rank, entry) in undo_history.iter().enumerate() {
+        if entry.undone {
+            continue;
         }
-        // Corrupt lines are silently skipped — sidecar is a derivable cache
+        if let Some(batch) = entry.import_batch.as_deref() {
+            undo_rank.entry(batch).or_insert((rank, entry.at.as_str()));
+        }
     }
-    Ok(entries)
-}
 
-/// Return the most recent `limit` entries (last-written first).
-pub fn read_recent(journal_dir: &Path, limit: usize) -> Result<Vec<ImportBatchEntry>> {
-    let mut all = read_all(journal_dir)?;
-    all.reverse(); // newest first
-    all.truncate(limit);
-    Ok(all)
-}
+    struct Acc {
+        institution: String,
+        source_file: String,
+        tx_count: usize,
+        files: BTreeSet<String>,
+        latest_date: chrono::NaiveDate,
+    }
 
-/// Remove the entry with the given batch_id (rewrites the whole sidecar).
-/// No-op if no matching entry.
-pub fn remove_entry(journal_dir: &Path, batch_id: &str) -> Result<()> {
-    let path = sidecar_path(journal_dir);
-    if !path.exists() { return Ok(()); }
-    let entries = read_all(journal_dir)?;
-    let remaining: Vec<&ImportBatchEntry> = entries.iter()
-        .filter(|e| e.batch_id != batch_id)
+    let mut grouped: HashMap<&str, Acc> = HashMap::new();
+    for tx in &index.transactions {
+        let Some(batch_id) = tx.import_batch.as_deref() else {
+            continue;
+        };
+        let rel = relative_journal_path(Path::new(&tx.journal_file), journal_dir);
+        let acc = grouped.entry(batch_id).or_insert_with(|| Acc {
+            institution: tx.import_source.clone().unwrap_or_default(),
+            source_file: tx.import_file.clone().unwrap_or_default(),
+            tx_count: 0,
+            files: BTreeSet::new(),
+            latest_date: tx.date,
+        });
+        acc.tx_count += 1;
+        acc.files.insert(rel);
+        if tx.date > acc.latest_date {
+            acc.latest_date = tx.date;
+        }
+        if acc.institution.is_empty() {
+            if let Some(src) = &tx.import_source {
+                acc.institution = src.clone();
+            }
+        }
+        if acc.source_file.is_empty() {
+            if let Some(file) = &tx.import_file {
+                acc.source_file = file.clone();
+            }
+        }
+    }
+
+    let mut rows: Vec<(Option<usize>, chrono::NaiveDate, ImportBatchEntry)> = grouped
+        .into_iter()
+        .map(|(batch_id, acc)| {
+            let (rank, committed_at) = match undo_rank.get(batch_id) {
+                Some((r, at)) => (Some(*r), (*at).to_string()),
+                None => (None, format!("{}T00:00:00Z", acc.latest_date.format("%Y-%m-%d"))),
+            };
+            (
+                rank,
+                acc.latest_date,
+                ImportBatchEntry {
+                    batch_id: batch_id.to_string(),
+                    committed_at,
+                    institution: acc.institution,
+                    tx_count: acc.tx_count,
+                    source_file: acc.source_file,
+                    journal_files: acc.files.into_iter().collect(),
+                },
+            )
+        })
         .collect();
-    // Atomic rewrite via tmp-file then rename.
-    let tmp = path.with_extension("jsonl.tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        use std::io::Write;
-        for entry in &remaining {
-            let line = serde_json::to_string(entry)
-                .map_err(|e| GleanError::ConfigError(format!("failed to serialize import batch: {e}")))?;
-            f.write_all(line.as_bytes())?;
-            f.write_all(b"\n")?;
-        }
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
-}
 
-/// Find one entry by id, if present.
-pub fn find_entry(journal_dir: &Path, batch_id: &str) -> Result<Option<ImportBatchEntry>> {
-    Ok(read_all(journal_dir)?.into_iter().find(|e| e.batch_id == batch_id))
+    // Newest undo rank first; entries not in the undo log follow newest-date first.
+    rows.sort_by(|a, b| match (a.0, b.0) {
+        (Some(ra), Some(rb)) => ra.cmp(&rb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.1.cmp(&a.1).then_with(|| a.2.batch_id.cmp(&b.2.batch_id)),
+    });
+
+    rows.into_iter().take(limit).map(|(_, _, e)| e).collect()
 }
 
 /// Remove every transaction bearing `; glean-import-batch: <batch_id>` from
-/// the given journal text — a live one, or one since voided. Returns
-/// `(new_text, removed_count)`.
-///
-/// A block starts at a live header (`is_header_line`) or a voided header (a
-/// `;`-prefixed line whose stripped form is a header line); a voided
-/// header's marker line, if the line directly above it is one, is part of
-/// the block and goes with it. From there the two block shapes end
-/// differently — a live block's contiguous run of indented, non-blank lines
-/// (matching `journal_rewriter::live_block_end`), a voided block's
-/// contiguous run of `;`-prefixed lines whose stripped form is indented and
-/// non-blank (matching `journal_rewriter::voided_block_end`) — because a
-/// column-0 line that ends one, such as an `account` directive or a
-/// trailing hand comment, does not always end the other the same way.
+/// the given journal text (live or voided) via the single canonical Journal CST.
+/// Returns `(new_text, removed_count)`.
 pub fn strip_batch_from_journal_text(text: &str, batch_id: &str) -> (String, usize) {
-    let needle = format!("; glean-import-batch: {}", batch_id);
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let Ok(doc) = cst::parse_document(text, "journal", "") else {
+        return (text.to_string(), 0);
+    };
+
+    let n = doc.items.len();
+    let mut drop_item = vec![false; n];
     let mut removed = 0usize;
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let is_voided = line.starts_with(';') && is_header_line(strip_void_prefix(line));
-        if !is_header_line(line) && !is_voided {
-            out.push(line);
+
+    for (idx, item) in doc.items.iter().enumerate() {
+        let matches = match item {
+            JournalItem::Transaction(tx) => tx.import_batch.as_deref() == Some(batch_id),
+            JournalItem::VoidedTransaction(v) => v.import_batch.as_deref() == Some(batch_id),
+            _ => false,
+        };
+        if matches {
+            removed += 1;
+            drop_item[idx] = true;
+            if idx + 1 < n && matches!(doc.items[idx + 1], JournalItem::BlankLine { .. }) {
+                drop_item[idx + 1] = true;
+            }
+        }
+    }
+
+    if removed == 0 {
+        return (text.to_string(), 0);
+    }
+
+    // If any removed block sat after the last surviving non-blank item (e.g.
+    // an appended batch at EOF), also strip the separator blank line(s)
+    // directly preceding that removed tail so EOF does not gain a trailing
+    // blank line. Blank lines after an untouched trailing item stay intact.
+    let last_surviving_content = (0..n).rfind(|&idx| {
+        !drop_item[idx] && !matches!(doc.items[idx], JournalItem::BlankLine { .. })
+    });
+    let tail_start = last_surviving_content.map_or(0, |idx| idx + 1);
+    let tail_has_removed = (tail_start..n).any(|idx| drop_item[idx]);
+    if tail_has_removed {
+        for (item, dropped) in doc.items[tail_start..].iter().zip(&mut drop_item[tail_start..]) {
+            if matches!(item, JournalItem::BlankLine { .. }) {
+                *dropped = true;
+            }
+        }
+    }
+
+    let mut edits: Vec<TextEdit> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if !drop_item[i] {
             i += 1;
             continue;
         }
-        // A voided block's marker sits on the line already pushed to `out`;
-        // if this block turns out to match, that marker is popped with it.
-        let has_marker = is_voided && out.last().is_some_and(|l| l.starts_with(VOID_MARKER));
-
-        let mut j = i + 1;
-        if is_voided {
-            while j < lines.len() {
-                let l = lines[j];
-                if !l.starts_with(';') { break; }
-                let stripped = strip_void_prefix(l);
-                if stripped.trim().is_empty() { break; }
-                if !(stripped.starts_with(' ') || stripped.starts_with('\t')) { break; }
-                j += 1;
-            }
-        } else {
-            while j < lines.len()
-                && (lines[j].starts_with(' ') || lines[j].starts_with('\t'))
-                && !lines[j].trim().is_empty()
-            {
-                j += 1;
-            }
+        let start = item_full_span(&doc.items[i]).start;
+        let mut end = item_full_span(&doc.items[i]).end;
+        i += 1;
+        while i < n && drop_item[i] {
+            end = item_full_span(&doc.items[i]).end;
+            i += 1;
         }
+        edits.push(TextEdit::new(start..end, String::new()));
+    }
 
-        let block = &lines[i..j];
-        // `strip_void_prefix` on a live line (never `;`-prefixed) returns it
-        // unchanged, so this one check works for both block shapes: the
-        // needle is matched against the line's content, not its comment mark.
-        let matches = block.iter().any(|l| strip_void_prefix(l).contains(&needle));
-        if matches {
-            removed += 1;
-            if has_marker { out.pop(); }
-            // Consume a single trailing blank separator if present; a header or
-            // EOF is left for the next iteration to handle.
-            i = if j < lines.len() && lines[j].trim().is_empty() {
-                j + 1
-            } else {
-                j
-            };
-        } else {
-            for l in block {
-                out.push(l);
-            }
-            if j < lines.len() && lines[j].trim().is_empty() {
-                out.push(lines[j]);
-                i = j + 1;
-            } else {
-                i = j;
-            }
-        }
+    match apply_text_edits(text, edits) {
+        Ok(out) => (out, removed),
+        Err(_) => (text.to_string(), 0),
     }
-    let mut joined = out.join("\n");
-    if text.ends_with('\n') && !joined.ends_with('\n') {
-        joined.push('\n');
+}
+
+fn item_full_span(item: &JournalItem) -> &std::ops::Range<usize> {
+    match item {
+        JournalItem::Transaction(tx) => &tx.full_span,
+        JournalItem::VoidedTransaction(v) => &v.full_span,
+        JournalItem::AccountDirective { full_span, .. }
+        | JournalItem::Comment { full_span, .. }
+        | JournalItem::BlankLine { full_span, .. } => full_span,
     }
-    (joined, removed)
 }
 
 /// Restore every deposit a paystub in `batch_id` voided: the voided blocks
@@ -301,5 +307,72 @@ account expenses:groceries
             out, "account expenses:groceries\n    ; glean-type: expense\n",
             "both directive lines must survive intact; got:\n{out}"
         );
+    }
+
+    #[test]
+    fn strip_batch_at_eof_leaves_no_extra_trailing_blank_line() {
+        let before = "\
+2026-01-05 * Existing Market
+    ; glean-id: 00000000-0000-4000-a000-000000000001
+    expenses:food  $10.00
+    assets:checking  -$10.00
+";
+        let with_batch = format!(
+            "{before}\n\
+2026-01-06 ! Imported One
+    ; glean-id: 00000000-0000-4000-a000-000000000002
+    ; glean-import-batch: batch-eof
+    expenses:food  $20.00
+    assets:checking  -$20.00
+
+2026-01-07 ! Imported Two
+    ; glean-id: 00000000-0000-4000-a000-000000000003
+    ; glean-import-batch: batch-eof
+    expenses:food  $30.00
+    assets:checking  -$30.00
+
+"
+        );
+        let (out, removed) = strip_batch_from_journal_text(&with_batch, "batch-eof");
+        assert_eq!(removed, 2);
+        assert_eq!(
+            out, before,
+            "removing a trailing batch must not leave an extra blank line at EOF; got:\n{out:?}"
+        );
+    }
+
+    #[test]
+    fn strip_batch_in_middle_preserves_separator_between_neighbors() {
+        let text = "\
+2026-01-05 * First
+    ; glean-id: 00000000-0000-4000-a000-000000000001
+    expenses:food  $10.00
+    assets:checking  -$10.00
+
+2026-01-06 ! Middle Batch
+    ; glean-id: 00000000-0000-4000-a000-000000000002
+    ; glean-import-batch: batch-mid
+    expenses:food  $20.00
+    assets:checking  -$20.00
+
+2026-01-07 * Third
+    ; glean-id: 00000000-0000-4000-a000-000000000003
+    expenses:food  $30.00
+    assets:checking  -$30.00
+";
+        let expected = "\
+2026-01-05 * First
+    ; glean-id: 00000000-0000-4000-a000-000000000001
+    expenses:food  $10.00
+    assets:checking  -$10.00
+
+2026-01-07 * Third
+    ; glean-id: 00000000-0000-4000-a000-000000000003
+    expenses:food  $30.00
+    assets:checking  -$30.00
+";
+        let (out, removed) = strip_batch_from_journal_text(text, "batch-mid");
+        assert_eq!(removed, 1);
+        assert_eq!(out, expected);
     }
 }

@@ -175,12 +175,14 @@ fn build_transaction_with_accounts(
                 amount:   record.amount,
                 currency: "USD".to_string(),
                 tags:     vec![],
+                balance_assertion: None,
             },
             Posting {
                 account:  institution_account,
                 amount:   -record.amount,
                 currency: "USD".to_string(),
                 tags:     vec![],
+                balance_assertion: None,
             },
         ]
     } else {
@@ -195,12 +197,14 @@ fn build_transaction_with_accounts(
                 amount:   -record.amount,
                 currency: "USD".to_string(),
                 tags:     vec![],
+                balance_assertion: None,
             },
             Posting {
                 account:  offset.to_string(),
                 amount:   record.amount,
                 currency: "USD".to_string(),
                 tags:     vec![],
+                balance_assertion: None,
             },
         ]
     };
@@ -219,6 +223,7 @@ fn build_transaction_with_accounts(
         // The physical line, not the record number — see `ImportRecord`
         // and report `B:B-20`.
         import_line:      Some(record.source_line as u32),
+        import_batch:     None,
         auto_categorized: true,
         notes:            record.notes.clone(),
         journal_file:     String::new(),

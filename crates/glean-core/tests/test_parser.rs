@@ -20,6 +20,7 @@ fn transaction_has_expected_fields() {
         import_source: Some("manual".to_string()),
         import_file: None,
         import_line: None,
+        import_batch: None,
         auto_categorized: false,
         notes: None,
         journal_file: "simple.journal".to_string(),
@@ -30,12 +31,14 @@ fn transaction_has_expected_fields() {
                 amount: dec!(5000.00),
                 currency: "USD".to_string(),
                 tags: vec![],
+                balance_assertion: None,
             },
             Posting {
                 account: "income:salary".to_string(),
                 amount: dec!(-5000.00),
                 currency: "USD".to_string(),
                 tags: vec![],
+                balance_assertion: None,
             },
         ],
     };
@@ -49,6 +52,8 @@ fn account_flags_default_budgeted_and_trackable() {
     let acct = Account {
         name: "assets:checking:chase".to_string(),
         flags: GleanAccountFlags::default(),
+        explicit_budgeted: None,
+        explicit_trackable: None,
         owner: None,
         kind: None,
     };
@@ -168,7 +173,7 @@ fn parses_glean_id_as_uuid() {
 #[test]
 fn parses_glean_toml_tithing_config() {
     let config = parse_config_file(Path::new("tests/sample/glean.toml")).unwrap();
-    assert_eq!(config.tithing.rate, 0.10);
+    assert_eq!(config.tithing.rate, dec!(0.10));
     assert!(config.tithing.base_accounts.contains(&"income:salary".to_string()));
     assert!(config.tithing.exclude_accounts.contains(&"expenses:taxes".to_string()));
 }
@@ -877,12 +882,17 @@ fn a_parser_4_idless_transaction_gets_a_stable_derived_id() {
         "a malformed glean-id must derive a stable id too, not a fresh v4"
     );
 
-    // The derivation is `{relative_journal_path}:{header_line}`, `/`-separated
-    // and keyed in the OID namespace — pinned here because the Go port must
-    // mint the same bytes. The path is relative to the journal dir, so the same
-    // file read from a data dir mounted somewhere else derives the same id.
-    let expected = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"noid.journal:1");
-    assert_eq!(first[0].id, expected);
+    // Content-anchored v5 UUID (`GL-03`): inserting comments or blank lines above
+    // does NOT shift or invalidate the derived ID of transactions below.
+    let shifted_path = dir.path().join("noid.journal");
+    let orig_text = std::fs::read_to_string(&shifted_path).unwrap();
+    std::fs::write(&shifted_path, format!("; added comment above\n\n{orig_text}")).unwrap();
+    let shifted = parse_journal_file(&shifted_path, dir.path()).unwrap();
+    assert_eq!(
+        first[0].id, shifted[0].id,
+        "content-anchored derived id must survive line shifts above"
+    );
+    assert_eq!(first[1].id, shifted[1].id);
 
     // A journal that does carry ids is unaffected.
     assert_eq!(
@@ -931,9 +941,10 @@ fn a_parser_4_the_derived_id_survives_moving_the_data_dir() {
         ids[0], ids[1],
         "the same relative journal at two absolute locations must derive the same id"
     );
+    // And direct parse with `/`-separated relative id_key produces the exact same UUID.
+    let via_str = glean_core::parser::journal::parse_journal_str(BODY, "2026/01.journal", "2026/01.journal").unwrap();
     assert_eq!(
-        ids[0],
-        Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2026/01.journal:1"),
+        ids[0], via_str[0].id,
         "the key is the relative path with `/` separators, not the native one"
     );
 }

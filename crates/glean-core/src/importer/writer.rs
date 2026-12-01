@@ -3,9 +3,9 @@ use crate::{
     models::{config::ImportConfig, transaction::Transaction},
 };
 use chrono::NaiveDate;
-use rust_decimal::Decimal;
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -116,13 +116,204 @@ pub(crate) fn write_transactions_with_batch(
     crate::fs_util::atomic_write(journal_path, text)
 }
 
-/// Copy a statement file to its destination (creates parent dirs if needed).
-pub(crate) fn copy_statement(src: &Path, dest: &Path) -> Result<()> {
+const MAX_STATEMENT_COLLISION_SLOTS: u32 = 10_000;
+
+/// True when `src` and `dest` refer to the same underlying file on disk
+/// (exact path, relative path, symlink, or hard link).
+fn paths_refer_to_same_file(src: &Path, dest: &Path) -> bool {
+    if let Ok(same) = same_file::is_same_file(src, dest) {
+        return same;
+    }
+    match (fs::canonicalize(src), fs::canonicalize(dest)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Compare two regular files byte-for-byte without loading whole files into memory.
+fn files_have_identical_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let meta_a = fs::metadata(a)?;
+    let meta_b = fs::metadata(b)?;
+    if meta_a.len() != meta_b.len() {
+        return Ok(false);
+    }
+    let mut fa = File::open(a)?;
+    let mut fb = File::open(b)?;
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let na = read_full_or_eof(&mut fa, &mut buf_a)?;
+        let nb = read_full_or_eof(&mut fb, &mut buf_b)?;
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_full_or_eof(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Return `<stem>-<n>.<ext>` (or `<name>-<n>` when `dest` has no extension).
+fn suffixed_statement_path(dest: &Path, n: u32) -> PathBuf {
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let filename = match dest.extension() {
+        Some(ext) => format!("{stem}-{n}.{}", ext.to_string_lossy()),
+        None => format!("{stem}-{n}"),
+    };
+    dest.with_file_name(filename)
+}
+
+fn candidate_statement_path(dest: &Path, slot: u32) -> PathBuf {
+    if slot <= 1 {
+        dest.to_path_buf()
+    } else {
+        suffixed_statement_path(dest, slot)
+    }
+}
+
+/// Determine the non-colliding archive path `copy_statement` will use for `src`
+/// and `dest`, without mutating disk. Used by `GleanStore` to capture the real
+/// target slot for undo before `import_commit_full` runs.
+pub(crate) fn resolve_statement_dest(src: &Path, dest: &Path) -> PathBuf {
+    for slot in 1..=MAX_STATEMENT_COLLISION_SLOTS {
+        let cand = candidate_statement_path(dest, slot);
+        match fs::symlink_metadata(&cand) {
+            Err(_) => return cand,
+            Ok(_) => {
+                if paths_refer_to_same_file(src, &cand) {
+                    return cand;
+                }
+                if fs::metadata(&cand).is_ok_and(|m| m.is_file())
+                    && files_have_identical_bytes(src, &cand).unwrap_or(false)
+                {
+                    return cand;
+                }
+            }
+        }
+    }
+    dest.to_path_buf()
+}
+
+/// Atomically copy `src` into a brand-new `dest` path by staging to a sibling
+/// temporary file, fsyncing it, and placing it into `dest` without clobbering.
+/// Returns `Ok(true)` if placed, `Ok(false)` if another writer raced to create
+/// `dest` first (caller should try the next collision slot).
+fn atomic_copy_to_new_file(src: &Path, dest: &Path) -> Result<bool> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".glean-stmt-{}.tmp", uuid::Uuid::new_v4()));
+
+    let write_res: io::Result<()> = (|| {
+        let mut reader = File::open(src)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut writer = opts.open(&tmp)?;
+        io::copy(&mut reader, &mut writer)?;
+        writer.flush()?;
+        writer.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+
+    // Prefer hard_link + remove_file so we never overwrite a file that appeared
+    // concurrently; fall back to atomic rename on filesystems without hard links.
+    let placed = match fs::hard_link(&tmp, dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            return Ok(false);
+        }
+        Err(_) => {
+            if let Err(e) = fs::rename(&tmp, dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            true
+        }
+    };
+
+    if placed {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(placed)
+}
+
+/// Archive a statement file safely to `dest` (creating parent dirs if needed)
+/// and return the actual archived path.
+///
+/// Safety guarantees:
+/// 1. If `src` and `dest` refer to the same underlying file (same path,
+///    relative path, symlink, or hard link), skip without touching `src`.
+/// 2. If `dest` already exists with identical bytes, skip without rewriting.
+/// 3. If `dest` already exists with different bytes (or is a directory/broken
+///    symlink), never overwrite it; pick the first non-colliding suffixed
+///    filename (`<stem>-2.<ext>`, `<stem>-3.<ext>`, ...).
+/// 4. Real copies stage through a fsynced temp file in the destination
+///    directory and move atomically into place.
+pub(crate) fn copy_statement(src: &Path, dest: &Path) -> Result<PathBuf> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(src, dest).map(|_| ())?;
-    Ok(())
+
+    for slot in 1..=MAX_STATEMENT_COLLISION_SLOTS {
+        let cand = candidate_statement_path(dest, slot);
+        match fs::symlink_metadata(&cand) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if atomic_copy_to_new_file(src, &cand)? {
+                    return Ok(cand);
+                }
+            }
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                if paths_refer_to_same_file(src, &cand) {
+                    return Ok(cand);
+                }
+                if fs::metadata(&cand).is_ok_and(|m| m.is_file())
+                    && files_have_identical_bytes(src, &cand)?
+                {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "could not find a free archive filename for {} after {MAX_STATEMENT_COLLISION_SLOTS} attempts",
+            dest.display()
+        ),
+    )
+    .into())
 }
 
 /// Strip control characters (newlines, CR, tabs, other C0) from a field before
@@ -136,15 +327,7 @@ pub(crate) fn copy_statement(src: &Path, dest: &Path) -> Result<()> {
 /// would otherwise be read back as the transaction's comment and its tag.
 /// The cache stores the payee through this too, so the running store and
 /// the file never disagree.
-pub(crate) fn journal_payee(s: &str) -> String {
-    sanitize_journal_text(s).replace(';', ",")
-}
-
-pub(crate) fn sanitize_journal_text(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
+pub(crate) use crate::validation::{format_amount, journal_payee, sanitize_journal_text};
 
 fn format_transaction(tx: &Transaction, batch_id: Option<&str>) -> String {
     let flag = if tx.reviewed { "*" } else { "!" };
@@ -207,34 +390,3 @@ fn format_transaction(tx: &Transaction, batch_id: Option<&str>) -> String {
     out
 }
 
-/// Format a `Decimal` as an hledger-style dollar amount:
-/// negative → `-$X.YZ`, non-negative → `$X.YZ`, always rounded to 2dp.
-///
-/// Shared across the importer, recurrence materialization, and the rewriter
-/// so every Glean-authored journal line renders identically.
-///
-/// Report `B:B-21`: the sign test was `amount < Decimal::ZERO`, which is false
-/// for a negative zero (`-Decimal::ZERO`, what a negating parser makes of a
-/// $0.00 row), so the non-negative branch ran — and `Display` printed the sign
-/// flag anyway, emitting `$-0.00`, the one form this comment promises never to
-/// produce. `is_sign_negative()` catches the sign; `!is_zero()` keeps a zero
-/// out of the `-$…` branch; `abs()` clears the flag `Display` would otherwise
-/// print. `money`/`rust_decimal` semantics are untouched — the normalisation
-/// is at this call site only.
-///
-/// The sign is read from the **rounded** value, not the value as given. Asking
-/// the unrounded amount is a second way into `-$0.00`: a sub-cent debit (an FX
-/// fee, an interest accrual, the remainder of a split) is negative and
-/// non-zero, so it entered the `-$…` branch and the rounding inside it then
-/// flattened the magnitude to zero. Rounding is symmetric about zero, so this
-/// moves nothing else: `-(x.round_dp(2))` and `(-x).round_dp(2)` agree at
-/// midpoints as well, pinned by
-/// `b_21_rounding_of_ordinary_negatives_is_unchanged_by_the_sign_fix`.
-pub(crate) fn format_amount(amount: Decimal) -> String {
-    let rounded = amount.round_dp(2);
-    if rounded.is_sign_negative() && !rounded.is_zero() {
-        format!("-${}", -rounded)
-    } else {
-        format!("${}", rounded.abs())
-    }
-}

@@ -57,6 +57,7 @@ function xferTx(id: string, from: string, to: string, amount = '98.00') {  // ma
     reviewed_by: null, transfer_pair: null, reimburses: null, import_source: null,
     import_file: null, import_line: null, auto_categorized: false, notes: null,
     journal_file: 'j', journal_line: 1,
+    household: { flow: 'transfer' as const, amount: '0', moved: amount, from, to },
     postings: [
       { account: to,   amount,               currency: 'USD', tags: [] },
       { account: from, amount: `-${amount}`, currency: 'USD', tags: [] },
@@ -741,15 +742,17 @@ describe('Transactions add tag', () => {
     expect(mockApi.removeTags).not.toHaveBeenCalled();
   });
 
-  it('refuses `trip alps` with the key:value hint before any write', async () => {
+  it('surfaces backend tag validation error for `trip alps`', async () => {
     mockApi.listTransactions.mockResolvedValue([reviewedTx()]);
+    mockApi.addTags.mockRejectedValueOnce(
+      'Validation error: Tag must contain exactly one \':\' separator: "trip alps"',
+    );
     render(<Transactions period={PERIOD} reloadKey={0} reload={vi.fn()} />);
     fireEvent.click(await rowAction('Add tag', 'HOTEL ALPINA'));
     const input = screen.getByLabelText('New tag for HOTEL ALPINA');
     fireEvent.change(input, { target: { value: 'trip alps' } });
     fireEvent.keyDown(input, { key: 'Enter' });
-    expect((await screen.findByRole('alert')).textContent).toMatch(/e\.g\. trip:alps/);
-    expect(mockApi.addTags).not.toHaveBeenCalled();
+    expect((await screen.findByRole('alert')).textContent).toMatch(/separator/);
   });
 
   it('a tag the row already had offers no undo', async () => {
