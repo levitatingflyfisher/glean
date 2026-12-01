@@ -439,13 +439,35 @@ enum NoteAction {
         /// Transaction id
         id: Uuid,
     },
-    /// Set or replace a transaction's note
-    #[command(long_about = "Example:\n  glean note set 785cc233-… \"Delta Dental — Jan 16 visit\"\n\nReplacing a note prints the old one, so a mistake can be put back.")]
+    /// Set or replace a transaction's note (or many from JSON lines)
+    #[command(long_about = "\
+Examples:
+  glean note set 785cc233-... \"Delta Dental - Jan 16 visit\"
+  glean note set --from-file notes.jsonl
+  glean note set --from-file - < notes.jsonl
+  glean note set --from-file notes.jsonl --dry-run
+
+With --from-file, each non-empty line is a JSON object:
+  {\"id\": \"<UUID>\", \"note\": \"<TEXT>\"}
+
+Pass - to read from standard input. Every line is checked before anything is
+written: malformed JSON, an unknown or repeated id, or an empty note fails,
+names the 1-based line, and changes nothing. Replacing a note prints the old
+one, so a mistake can be put back. The whole batch is one undo step
+(`glean undo`); --dry-run previews without writing.")]
     Set {
-        /// Transaction id
-        id: Uuid,
-        /// Note text
-        text: String,
+        /// Transaction id (omit when using --from-file)
+        #[arg(required_unless_present = "from_file", requires = "text", conflicts_with = "from_file")]
+        id: Option<Uuid>,
+        /// Note text (omit when using --from-file)
+        #[arg(required_unless_present = "from_file", requires = "id", conflicts_with = "from_file")]
+        text: Option<String>,
+        /// Read {"id", "note"} JSON lines from PATH, or - for stdin
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["id", "text"])]
+        from_file: Option<PathBuf>,
+        /// Preview what would change without writing anything
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Remove a transaction's note
     #[command(long_about = "Example:\n  glean note clear 785cc233-…\n\nThe removed note is printed, so it can be put back.")]
@@ -682,7 +704,15 @@ fn main() -> Result<()> {
         }
         Some(Commands::Note { action }) => match action {
             NoteAction::Show { id } => cli::note::show(&dir, id)?,
-            NoteAction::Set { id, text } => cli::note::set(&dir, id, &text)?,
+            NoteAction::Set { id, text, from_file, dry_run } => match from_file {
+                Some(path) => cli::note::set_batch(&dir, &path, dry_run)?,
+                None => cli::note::set(
+                    &dir,
+                    id.expect("clap requires id without --from-file"),
+                    text.as_deref().expect("clap requires text without --from-file"),
+                    dry_run,
+                )?,
+            },
             NoteAction::Clear { id } => cli::note::clear(&dir, id)?,
         },
         Some(Commands::Tag { action }) => match action {

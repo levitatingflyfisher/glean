@@ -442,7 +442,8 @@ Prints the link, then `Undo: glean undo`.
 ### `note show|set|clear` — a transaction's note
 ```
 glean note show  <UUID>
-glean note set   <UUID> <TEXT>
+glean note set   <UUID> <TEXT> [--dry-run]
+glean note set   --from-file <PATH|-> [--dry-run]
 glean note clear <UUID>
 ```
 The same free-text memo the GUI's Transactions screen edits, stored in the
@@ -450,6 +451,22 @@ journal as `; glean-notes:`. Reading and writing are separate verbs, so a
 stray word after `show` is a usage error rather than an overwrite. `set` and
 `clear` print the note they replaced or removed on stderr, so it can be put
 back; `show` prints the note alone on stdout. Find ids with `glean search`.
+
+For many notes at once, pass `--from-file <PATH>` (or `--from-file -` for
+standard input) with JSON lines, one `{"id": "<UUID>", "note": "<TEXT>"}`
+object per non-empty line, so notes can hold commas, tabs, and quotes without
+delimiter escaping:
+```
+{"id": "785cc233-...", "note": "Delta Dental, \"cleaning\"\tJan 16"}
+{"id": "9a9a56d6-...", "note": "Hardware store: paint, rollers"}
+```
+Batch mode is **all-or-nothing**: every line is checked before anything is
+written. Malformed JSON, an unknown or repeated id, or an empty note stops
+with the 1-based line number and changes nothing. Valid batches save in a
+single `apply_transaction_edits` pass (one atomic write per touched journal
+file) and a single `glean undo` step that restores every note at once. Each
+replaced note is printed on stderr; `--dry-run` validates and previews without
+writing anything.
 
 ### `tag add|rm|list|totals` — key:value tags
 ```
