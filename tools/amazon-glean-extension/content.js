@@ -6,6 +6,9 @@
 (function () {
   'use strict';
 
+  if (globalThis.__gleanAmazonLoaded) return;
+  globalThis.__gleanAmazonLoaded = true;
+
   console.log('[Glean] content script loaded on', location.href);
 
   const ext = globalThis.browser ?? globalThis.chrome;
@@ -34,6 +37,22 @@
       Enricher.clearCategoryCache()
         .then(() => sendResponse({ ok: true }));
       return true;
+    }
+    if (msg?.action === 'togglePanel') {
+      ensureOverlay();
+      const root = document.getElementById('glean-overlay-root')?.shadowRoot;
+      const panel = root?.querySelector('#panel');
+      if (panel) panel.classList.toggle('open');
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (msg?.action === 'openPanel') {
+      ensureOverlay();
+      const root = document.getElementById('glean-overlay-root')?.shadowRoot;
+      const panel = root?.querySelector('#panel');
+      if (panel) panel.classList.add('open');
+      sendResponse({ ok: true });
+      return false;
     }
     return false;
   });
@@ -194,7 +213,7 @@
 
     const host = document.createElement('div');
     host.id = 'glean-overlay-root';
-    host.style.cssText = 'all:initial; position:fixed; z-index:2147483647; right:16px; bottom:16px;';
+    host.style.cssText = 'all:initial; position:fixed; z-index:2147483647; left:16px; bottom:16px;';
     document.body.appendChild(host);
 
     const root = host.attachShadow({ mode: 'open' });
@@ -211,7 +230,7 @@
         #fab:hover { background: #893F21; }
         #panel {
           display: none;
-          position: absolute; right: 0; bottom: 52px;
+          position: absolute; left: 0; bottom: 52px;
           width: 360px; max-height: 75vh; overflow: auto;
           background: #FBF8F4; color: #2C1810;
           border: 1px solid #C7B9A0; border-radius: 8px;
