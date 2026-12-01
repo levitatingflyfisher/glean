@@ -48,3 +48,13 @@ describe('Sparkline', () => {
     expect(container.querySelector('.chart-grid')).toBeNull();
   });
 });
+
+describe('Sparkline — ledger variant', () => {
+  it('draws one neutral line and only the last point as a dot', () => {
+    const pts = [1, 3, 2, 5].map((v, i) => ({ label: `m${i}`, value: v }));
+    const { container } = render(<Sparkline points={pts} variant="ledger" testId="s" />);
+    expect(container.querySelectorAll('path.spark-line').length).toBe(1);
+    expect(container.querySelectorAll('circle').length).toBe(1);
+    expect(container.querySelector('circle.spark-end')).toBeTruthy();
+  });
+});

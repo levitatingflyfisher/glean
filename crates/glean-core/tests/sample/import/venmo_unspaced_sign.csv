@@ -1,0 +1,2 @@
+Username,ID,Datetime,Type,Status,Note,From,To,Amount (total),Amount (tip),Amount (tax),Amount (fee),Funding Source,Destination,Beginning Balance,Ending Balance,Statement Period Venmo Fees,Terminal Location,Year to Date Venmo Fees,Disclaimer
+jdoe,111,2026-03-05T12:00:00,Payment,Complete,Pizza money drift,John Doe,Jane Smith,-25.00,,,,Venmo balance,,100.00,75.00,,,0.00,

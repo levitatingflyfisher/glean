@@ -235,3 +235,306 @@ fn matches_query_searches_payee_account_amount() {
     assert!(tx.matches_query(""),              "empty matches all");
     assert!(!tx.matches_query("zzz-nope"),     "non-match");
 }
+
+#[test]
+fn matches_query_searches_the_note_case_insensitively() {
+    // A note is where a person writes what a row was ("Ruth's birthday
+    // present"); one search box must find it like it finds the payee.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("march.journal"), PENDING_JOURNAL).unwrap();
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let id = store.unreviewed_transactions(None, None).unwrap()[0].id;
+    store.set_notes(id, "Gift for ZÜRICH cousins").unwrap();
+
+    let txs = store.unreviewed_transactions(None, None).unwrap();
+    let tx = &txs[0];
+    assert!(tx.matches_query("gift"),        "note, lower-case query");
+    assert!(tx.matches_query("zürich"),      "note, Unicode fold (Ü ~ ü)");
+    assert!(tx.matches_query("  COUSINS "),  "note, trimmed upper-case query");
+    assert!(!tx.matches_query("zurich"),     "accents still matter, as for the payee");
+
+    // And through the scoped read every surface lists from.
+    let scoped = store.transactions_in_scope(&glean_core::scope::Scope::everything()).unwrap();
+    assert!(scoped.iter().any(|t| t.matches_query("cousins")), "transactions_in_scope carries notes");
+}
+
+// ── A-JR-3: categorize must not corrupt a payee or half-apply ───────────────
+
+/// Payee contains ` ! ` and the header carries no flag at all. The flag flip
+/// used to be `replacen(" ! ", " * ", 1)` over the whole header line, so it hit
+/// the payee: the transaction came back "categorized" with its payee
+/// permanently rewritten and its review state unchanged. Report id `A:A-JR-3`.
+const BANG_PAYEE_JOURNAL: &str = "2026-03-05 Hey ! You Cafe
+    ; glean-id: 11111111-1111-4111-b111-111111111111
+    expenses:uncategorized               $127.43  ; made-up amount
+    liabilities:credit:chase-sapphire  -$127.43  ; made-up amount
+";
+
+/// No flag and no ` ! ` anywhere: the flip errored — but only after
+/// `recategorize_posting` had already written the account change to disk in a
+/// separate pass, so the user was told the operation failed while half of it
+/// had landed. Report id `A:A-JR-3`.
+const FLAGLESS_JOURNAL: &str = "2026-03-05 Plain Payee Cafe
+    ; glean-id: 11111111-1111-4111-b111-111111111111
+    expenses:uncategorized               $127.43  ; made-up amount
+    liabilities:credit:chase-sapphire  -$127.43  ; made-up amount
+";
+
+fn store_with(journal: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    let journal_path = dir.path().join("march.journal");
+    fs::write(&journal_path, journal).unwrap();
+    (dir, journal_path)
+}
+
+#[test]
+fn a_jr_3_categorize_never_rewrites_a_payee() {
+    let (dir, journal_path) = store_with(BANG_PAYEE_JOURNAL);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+
+    let err = store
+        .recategorize_many(&[tx_id], "expenses:food:groceries")
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("neither"),
+        "a flagless header is the neither-flag case, whatever its payee says; got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&journal_path).unwrap(),
+        BANG_PAYEE_JOURNAL,
+        "the payee is user/statement data — glean must not rewrite a byte of it"
+    );
+}
+
+#[test]
+fn a_jr_3_failed_categorize_leaves_the_journal_untouched() {
+    let (dir, journal_path) = store_with(FLAGLESS_JOURNAL);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+
+    let err = store
+        .recategorize_many(&[tx_id], "expenses:food:groceries")
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("neither"),
+        "expected the neither-flag error, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&journal_path).unwrap(),
+        FLAGLESS_JOURNAL,
+        "a categorize that reports failure must leave the journal byte-identical"
+    );
+}
+
+/// The composed move-and-review must be reachable from outside `glean-core`.
+/// `recategorize_many` used it, but the CLI's review loop and the TUI reached
+/// for `recategorize_posting` + `mark_reviewed` instead — two journal writes,
+/// so a header the flip rejects left the account change on disk while the user
+/// was told the operation failed. Report id `A:A-JR-3` (Repro B), still live at
+/// `glean-cli/src/cli/review.rs` and `glean-cli/src/tui/app.rs` until this
+/// method went public. Byte-equality is the whole assertion: it fails if either
+/// half of the pair landed.
+#[test]
+fn a_jr_3_recategorize_and_review_is_all_or_nothing() {
+    let (dir, journal_path) = store_with(FLAGLESS_JOURNAL);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "11111111-1111-4111-b111-111111111111".parse().unwrap();
+
+    let err = store
+        .recategorize_and_review(tx_id, "expenses:uncategorized", "expenses:food:groceries")
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("neither"),
+        "expected the neither-flag error, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&journal_path).unwrap(),
+        FLAGLESS_JOURNAL,
+        "a move-and-review that reports failure must leave the journal byte-identical"
+    );
+}
+
+// ── A-JR-1 / A-JR-2 at the store level: what `glean categorize` runs ────────
+//
+// Both Repros are `glean categorize` against a journal on disk, but the tests
+// that closed them drive `replace_posting_account` / `append_posting_tags` on
+// in-memory strings. These two pin the same defects one layer up, through
+// `recategorize_many` — the call `glean categorize` actually makes — on a
+// temp-dir journal that is re-opened afterwards to prove it still parses.
+// They are regression pins, not red→green: the fixes are already in.
+
+/// A transaction whose postings are two-space indented — hledger's minimum, and
+/// what a hand-kept or hledger-written journal looks like. Nothing in these
+/// tests targets it, so it must come back byte-for-byte.
+const TWO_SPACE_BLOCK: &str = "2026-03-06 * Water Bill
+  ; glean-id: 88888888-8888-4888-b888-888888888888
+  expenses:utilities:water  $40.00
+  liabilities:credit:chase-sapphire  -$40.00
+";
+
+/// `A:A-JR-1`, on disk: the category leg elides its amount (hledger's
+/// auto-balancing form, which VISION #4 blesses). The rewriter used to re-emit
+/// the OLD account name in the amount column — `expenses:food  expenses:uncategorized`
+/// — leaving a line neither glean nor hledger can read, so the next load of the
+/// data dir failed.
+#[test]
+fn a_jr_1_categorize_keeps_an_elided_category_leg_elided() {
+    let journal = format!(
+        "2026-03-05 ! Grocery Store\n\
+         \x20   ; glean-id: 77777777-7777-4777-b777-777777777777\n\
+         \x20   liabilities:credit:chase-sapphire  -$50.00\n\
+         \x20   expenses:uncategorized\n\
+         \n\
+         {TWO_SPACE_BLOCK}"
+    );
+    let (dir, journal_path) = store_with(&journal);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "77777777-7777-4777-b777-777777777777".parse().unwrap();
+
+    let n = store.recategorize_many(&[tx_id], "expenses:food:groceries").unwrap();
+    assert_eq!(n.recategorized, 1, "the elided leg is a category leg like any other");
+
+    let content = fs::read_to_string(&journal_path).unwrap();
+    assert!(
+        content.lines().any(|l| l.trim() == "expenses:food:groceries"),
+        "the leg must stay elided — account alone, no amount column; got:\n{content}"
+    );
+    assert!(!content.contains("expenses:uncategorized"), "the old account is gone, not re-emitted");
+    assert!(
+        content.contains(TWO_SPACE_BLOCK),
+        "a transaction this call never touched keeps its two-space indentation byte-for-byte; got:\n{content}"
+    );
+
+    // The real damage was that the corrupted line stopped the data dir loading,
+    // so re-opening is the assertion that matters most.
+    let reopened = GleanStore::from_dir(dir.path()).unwrap();
+    let balances = reopened.account_balances().unwrap();
+    let groceries = balances.iter().find(|(a, _)| a == "expenses:food:groceries");
+    assert_eq!(
+        groceries.map(|(_, amt)| amt.to_string()),
+        Some("50.00".to_string()),
+        "the elided leg still balances the transaction after the rewrite; balances: {balances:?}"
+    );
+}
+
+/// `A:A-JR-2`, on disk: the target transaction's own postings are two-space
+/// indented. The rewriter demanded exactly four spaces, so it could not see a
+/// posting the parser had already read and listed — `glean categorize` failed
+/// with "Account 'expenses:uncategorized' not found in transaction …" on a
+/// transaction plainly showing that account.
+///
+/// The line that IS rewritten comes back in glean's four-space, 44-column house
+/// style. That is normalize-on-touch, the accepted write-path contract
+/// (`docs/research/mutation-write-path.md`) and already pinned by
+/// `replace_account_preserves_amount`; what must not move is everything else.
+#[test]
+fn a_jr_2_categorize_reaches_a_two_space_indented_posting() {
+    let journal = "2026-03-08 ! Corner Cafe\n\
+                   \x20 ; glean-id: 99999999-9999-4999-b999-999999999999\n\
+                   \x20 expenses:uncategorized  $10.00\n\
+                   \x20 liabilities:credit:chase-sapphire  -$10.00\n";
+    let (dir, journal_path) = store_with(journal);
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let tx_id: uuid::Uuid = "99999999-9999-4999-b999-999999999999".parse().unwrap();
+
+    let n = store.recategorize_many(&[tx_id], "expenses:food:coffee").unwrap();
+    assert_eq!(n.recategorized, 1, "a two-space posting is not invisible to the rewriter");
+
+    let content = fs::read_to_string(&journal_path).unwrap();
+    assert!(content.contains("expenses:food:coffee"), "the move landed");
+    assert!(!content.contains("expenses:uncategorized"));
+    assert!(content.contains("$10.00"), "the amount survived the re-render"); // made-up amount
+    for untouched in ["  ; glean-id: 99999999-9999-4999-b999-999999999999",
+                      "  liabilities:credit:chase-sapphire  -$10.00"] { // made-up amount
+        assert!(
+            content.lines().any(|l| l == untouched),
+            "lines this call did not touch keep their two spaces: {untouched:?}; got:\n{content}"
+        );
+    }
+
+    let reopened = GleanStore::from_dir(dir.path()).unwrap();
+    let txs = reopened.export_transactions(None, None).unwrap();
+    assert_eq!(txs.len(), 1, "the file still parses as one transaction");
+    assert!(
+        txs[0].postings.iter().any(|p| p.account == "expenses:food:coffee"),
+        "and it comes back on the new account; got {:?}", txs[0].postings
+    );
+}
+
+// ── t·F4: reviewing a transaction has to survive the next load ──────────────
+
+/// The whole point of `mark_reviewed`, end to end, on a journal shaped like
+/// journals that state the review state twice, in the header flag and in a
+/// `; glean-reviewed:` comment. The test adds that comment to the sample's
+/// pending transaction.
+///
+/// Before the t·F4 fix, marking the pending transaction reviewed
+/// flipped the header to `*`, left `; glean-reviewed: false` sitting under it,
+/// and the next `GleanStore::from_dir` — which rebuilds the cache from the
+/// journals every startup, so this is *every* startup — read the comment last
+/// and handed the transaction back as pending. The user reviewed it; glean
+/// forgot, silently, for as long as the comment was there.
+///
+/// Both halves of the fix are asserted: the reload (the parser lets the header
+/// win) and the bytes on disk (the rewriter keeps the comment honest).
+#[test]
+fn t_f4_mark_reviewed_survives_a_reload_of_a_journal_with_a_reviewed_comment() {
+    let dir = tempdir().unwrap();
+    // The fixture's own glean.toml points `journal_dir` at `tests/sample`,
+    // which does not exist inside the tempdir — copy the journal and give it a
+    // config rooted where it actually lives, or the store loads nothing and
+    // this test passes without testing anything.
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    let journal_path = dir.path().join("simple.journal");
+    let sample = fs::read_to_string("tests/sample/simple.journal").unwrap();
+    let pending_id = "    ; glean-id: 10000000-0000-4000-8000-000000000002\n";
+    assert!(sample.contains(pending_id), "the sample's pending transaction moved");
+    fs::write(
+        &journal_path,
+        sample.replace(pending_id, &format!("{pending_id}    ; glean-reviewed: false\n")),
+    )
+    .unwrap();
+
+    let tx_id: uuid::Uuid = "10000000-0000-4000-8000-000000000002".parse().unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    assert_eq!(
+        store.unreviewed_transactions(None, None).unwrap().len(),
+        1,
+        "the fixture starts with exactly one pending transaction"
+    );
+    store.mark_reviewed(tx_id).unwrap();
+    drop(store);
+
+    // What the next startup reads.
+    let reloaded = GleanStore::from_dir(dir.path()).unwrap();
+    let tx = reloaded
+        .export_transactions(None, None)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == tx_id)
+        .expect("the reviewed transaction must still be in the journal");
+    assert!(
+        tx.reviewed,
+        "a transaction marked reviewed must still be reviewed after a reload"
+    );
+    assert!(
+        reloaded.unreviewed_transactions(None, None).unwrap().is_empty(),
+        "nothing is pending any more"
+    );
+
+    // And the file itself no longer contradicts its own header.
+    let text = fs::read_to_string(&journal_path).unwrap();
+    assert!(text.contains("2026-03-06 * Corner Grocery"), "header flipped:\n{text}");
+    assert!(
+        text.contains("    ; glean-reviewed: true"),
+        "the comment must have been corrected, not left stale:\n{text}"
+    );
+    assert!(
+        !text.contains("glean-reviewed: false"),
+        "no `; glean-reviewed: false` may survive under a `*` header:\n{text}"
+    );
+}

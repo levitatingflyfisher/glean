@@ -146,14 +146,14 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
   return (
     <div className="card" style={{ marginBottom: 20 }}>
       <h3 style={{ marginTop: 0 }}>Map columns for this CSV</h3>
-      <p style={{ fontSize: 13, color: 'var(--text-dim)' }}>
+      <p style={{ fontSize: '0.8667rem', color: 'var(--text-dim)' }}>
         Glean didn't recognize this file's format. Tell it which column is
         which and save the mapping so the next import just works.
       </p>
 
       {/* Headers + sample rows so the user can see what they're mapping */}
       <div style={{ overflowX: 'auto', marginBottom: 12 }}>
-        <table className="data-table" style={{ fontSize: 12 }}>
+        <table className="data-table" style={{ fontSize: '0.8rem' }}>
           <thead><tr>{preview.headers.map((h) => <th key={h}>{h}</th>)}</tr></thead>
           <tbody>
             {preview.sample_rows.slice(0, 3).map((row, i) => (
@@ -166,7 +166,7 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
       {/* Naming */}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 12 }}>
         <label>
-          <div style={{ fontSize: 12, fontWeight: 600 }}>Save as (slug)</div>
+          <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>Save as (slug)</div>
           <input
             type="text"
             aria-label="Slug"
@@ -177,7 +177,7 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
           />
         </label>
         <label>
-          <div style={{ fontSize: 12, fontWeight: 600 }}>Display name</div>
+          <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>Display name</div>
           <input
             type="text"
             aria-label="Display name"
@@ -192,7 +192,7 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
       {/* Column role mapping */}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 12 }}>
         <label>
-          <div style={{ fontSize: 12, fontWeight: 600 }}>Date column</div>
+          <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>Date column</div>
           <select aria-label="Date column" value={dateCol} onChange={(e) => setDateCol(e.target.value)} style={{ width: '100%' }}>
             <option value="">— pick a column —</option>
             {preview.headers.map((h) => <option key={h} value={h}>{h}</option>)}
@@ -200,14 +200,14 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
         </label>
 
         <label>
-          <div style={{ fontSize: 12, fontWeight: 600 }}>Date format</div>
+          <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>Date format</div>
           <select aria-label="Date format" value={dateFormat} onChange={(e) => setDateFormat(e.target.value)} style={{ width: '100%' }}>
             {DATE_FORMATS.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
           </select>
         </label>
 
         <label>
-          <div style={{ fontSize: 12, fontWeight: 600 }}>Payee column</div>
+          <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>Payee column</div>
           <select aria-label="Payee column" value={payeeCol} onChange={(e) => setPayeeCol(e.target.value)} style={{ width: '100%' }}>
             <option value="">— pick a column —</option>
             {preview.headers.map((h) => <option key={h} value={h}>{h}</option>)}
@@ -215,7 +215,7 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
         </label>
 
         <label>
-          <div style={{ fontSize: 12, fontWeight: 600 }}>Description (optional)</div>
+          <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>Description (optional)</div>
           <select aria-label="Description column" value={descCol} onChange={(e) => setDescCol(e.target.value)} style={{ width: '100%' }}>
             <option value="">— none —</option>
             {preview.headers.map((h) => <option key={h} value={h}>{h}</option>)}
@@ -225,7 +225,7 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
 
       {/* Amount mode + sign convention */}
       <div style={{ marginBottom: 12 }}>
-        <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Amount columns</div>
+        <div style={{ fontSize: '0.8rem', fontWeight: 600, marginBottom: 4 }}>Amount columns</div>
         <label style={{ marginRight: 16 }}>
           <input
             type="radio"
@@ -249,7 +249,7 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
 
         {amountMode === 'single' ? (
           <label>
-            <div style={{ fontSize: 12, fontWeight: 600, marginTop: 8 }}>Amount column</div>
+            <div style={{ fontSize: '0.8rem', fontWeight: 600, marginTop: 8 }}>Amount column</div>
             <select aria-label="Amount column" value={amountCol} onChange={(e) => setAmountCol(e.target.value)} style={{ width: '100%' }}>
               <option value="">— pick a column —</option>
               {preview.headers.map((h) => <option key={h} value={h}>{h}</option>)}
@@ -258,14 +258,14 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
         ) : (
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginTop: 8 }}>
             <label>
-              <div style={{ fontSize: 12, fontWeight: 600 }}>Debit column</div>
+              <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>Debit column</div>
               <select aria-label="Debit column" value={debitCol} onChange={(e) => setDebitCol(e.target.value)} style={{ width: '100%' }}>
                 <option value="">— pick —</option>
                 {preview.headers.map((h) => <option key={h} value={h}>{h}</option>)}
               </select>
             </label>
             <label>
-              <div style={{ fontSize: 12, fontWeight: 600 }}>Credit column</div>
+              <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>Credit column</div>
               <select aria-label="Credit column" value={creditCol} onChange={(e) => setCreditCol(e.target.value)} style={{ width: '100%' }}>
                 <option value="">— pick —</option>
                 {preview.headers.map((h) => <option key={h} value={h}>{h}</option>)}
@@ -277,9 +277,9 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
 
       {amountMode === 'single' && (
         <div style={{ marginBottom: 12 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Sign convention</div>
+          <div style={{ fontSize: '0.8rem', fontWeight: 600, marginBottom: 4 }}>Sign convention</div>
           {SIGN_CONVENTIONS.map((sc) => (
-            <label key={sc.value} style={{ display: 'block', fontSize: 13 }}>
+            <label key={sc.value} style={{ display: 'block', fontSize: '0.8667rem' }}>
               <input
                 type="radio"
                 name="sign_convention"
@@ -296,7 +296,7 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
       {/* Skip banner rows */}
       <div style={{ marginBottom: 12 }}>
         <label>
-          <span style={{ fontSize: 12, fontWeight: 600 }}>Skip banner rows</span>{' '}
+          <span style={{ fontSize: '0.8rem', fontWeight: 600 }}>Skip banner rows</span>{' '}
           <input
             type="number"
             aria-label="Skip rows"
@@ -306,7 +306,7 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
             onChange={(e) => setSkipRows(parseInt(e.target.value || '0', 10))}
             style={{ width: 60, fontFamily: 'var(--font-mono)' }}
           />
-          <span style={{ fontSize: 12, color: 'var(--text-dim)', marginLeft: 6 }}>
+          <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)', marginLeft: 6 }}>
             (0 for most banks; set if the CSV has informational rows before the header)
           </span>
         </label>
@@ -314,7 +314,7 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
 
       {/* Account picker */}
       <div style={{ marginBottom: 12 }}>
-        <div style={{ fontSize: 12, fontWeight: 600 }}>Default hledger account</div>
+        <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>Default hledger account</div>
         {showPicker ? (
           <AccountPicker
             value={account}
@@ -324,7 +324,7 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
         ) : (
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <code style={{ flex: 1 }}>{account}</code>
-            <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => setShowPicker(true)}>
+            <button type="button" className="btn-secondary" style={{ fontSize: '0.8rem' }} onClick={() => setShowPicker(true)}>
               Choose account
             </button>
           </div>
@@ -334,8 +334,8 @@ export default function ColumnMappingForm({ preview, onImported, onCancel }: Pro
       {/* Preview parse */}
       {previewRows && (
         <div className="card" style={{ marginBottom: 12, background: 'var(--surface2)' }}>
-          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Preview (raw values as mapped)</div>
-          <table className="data-table" style={{ fontSize: 12 }}>
+          <div style={{ fontSize: '0.8rem', fontWeight: 600, marginBottom: 4 }}>Preview (raw values as mapped)</div>
+          <table className="data-table" style={{ fontSize: '0.8rem' }}>
             <thead><tr><th>Date</th><th>Payee</th><th>Amount</th></tr></thead>
             <tbody>
               {previewRows.map((r, i) => (

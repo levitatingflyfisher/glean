@@ -1,5 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import * as api from '../api';
+import { clearDraft, getDraft, setTypedDraft } from '../drafts';
+import { useBusy } from '../hooks/useBusy';
 import { asNum } from '../helpers';
 import Modal from './Modal';
 import type { EnvelopeStatus } from '../types';
@@ -15,6 +17,12 @@ interface Props {
   onMoved:  () => void;
 }
 
+type MoveFields = {
+  destName: string;
+  amount:   string;
+};
+type MoveDraft = Partial<MoveFields>;
+
 /**
  * Mid-month "Move money" modal for envelope budgeting.
  *
@@ -27,10 +35,35 @@ export default function MoveMoneyModal({
   year, month, source, envelopes, onClose, onMoved,
 }: Props) {
   const candidates = envelopes.filter(e => e.name !== source.name);
-  const [destName, setDestName] = useState(candidates[0]?.name ?? '');
-  const [amount,   setAmount]   = useState('');
-  const [loading,  setLoading]  = useState(false);
+
+  // Reopening restores the half-typed move (WP-06 / a·F2) — but only for the
+  // same envelope in the same month. This form moves real money, so a figure
+  // typed for Food in March must not turn up prefilled on Gas, or on Food in
+  // April: a number the user did not type for THIS move is worse than an
+  // empty box.
+  const draftKey = `move-money:${year}-${month}:${source.name}`;
+  const draft = getDraft<MoveDraft>(draftKey);
+  // Even within one source, a drafted destination can go stale — an envelope
+  // renamed or removed in glean.toml between openings — so it is honoured only
+  // while it is still a real candidate.
+  const draftedDest = draft && candidates.some(c => c.name === draft.destName)
+    ? draft.destName
+    : undefined;
+
+  const defaultDest = candidates[0]?.name ?? '';
+  const [destName, setDestName] = useState(draftedDest ?? defaultDest);
+  const [amount,   setAmount]   = useState(draft?.amount ?? '');
+  // A second click mid-write would move the money twice (WP-31d).
+  const [busy,     run]         = useBusy();
   const [error,    setError]    = useState<string | null>(null);
+
+  useEffect(() => {
+    setTypedDraft<MoveFields>(
+      draftKey,
+      { destName, amount },
+      { destName: defaultDest, amount: '' },
+    );
+  }, [draftKey, defaultDest, destName, amount]);
 
   const dest        = candidates.find(e => e.name === destName) ?? candidates[0];
   const sourceAlloc = asNum(source.allocated);
@@ -50,15 +83,17 @@ export default function MoveMoneyModal({
       setError('Enter a positive amount.');
       return;
     }
-    setLoading(true);
     setError(null);
-    try {
-      await api.moveEnvelopeAllocation(year, month, source.name, dest.name, amount.trim());
-      onMoved();
-    } catch (err) {
-      setError(String(err));
-      setLoading(false);
-    }
+    await run(async () => {
+      try {
+        await api.moveEnvelopeAllocation(year, month, source.name, dest.name, amount.trim());
+        // Moved — forget the draft. A rejected move keeps it.
+        clearDraft(draftKey);
+        onMoved();
+      } catch (err) {
+        setError(String(err));
+      }
+    });
   }
 
   return (
@@ -92,7 +127,7 @@ export default function MoveMoneyModal({
             />
           </div>
 
-          <div style={{ fontSize: 13, color: 'var(--text-dim)', marginBottom: 8 }}>
+          <div style={{ fontSize: '0.8667rem', color: 'var(--text-dim)', marginBottom: 8 }}>
             <div>
               <strong>{source.name}</strong>{' '}
               {api.fmtUsd(source.allocated)} →{' '}
@@ -110,20 +145,20 @@ export default function MoveMoneyModal({
               </div>
             )}
             {overspend && (
-              <div style={{ color: 'var(--negative)', marginTop: 4, fontSize: 12 }}>
+              <div style={{ color: 'var(--negative)', marginTop: 4, fontSize: '0.8rem' }}>
                 Amount exceeds the current allocation — source will overspend.
               </div>
             )}
           </div>
 
-          {error && <div className="error" style={{ fontSize: 13, marginBottom: 8 }}>{error}</div>}
+          {error && <div className="error" style={{ fontSize: '0.8667rem', marginBottom: 8 }}>{error}</div>}
 
           <div className="modal-actions">
-            <button type="button" className="btn-secondary" onClick={onClose} disabled={loading}>
+            <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>
               Cancel
             </button>
-            <button type="submit" className="btn-primary" disabled={loading || !dest}>
-              {loading ? 'Moving…' : 'Move'}
+            <button type="submit" className="btn-primary" disabled={busy || !dest}>
+              {busy ? 'Moving…' : 'Move'}
             </button>
           </div>
         </form>

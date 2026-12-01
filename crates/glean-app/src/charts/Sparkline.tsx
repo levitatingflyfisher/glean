@@ -1,5 +1,5 @@
 import { scalePoint, scaleLinear } from 'd3-scale';
-import { line as d3line } from 'd3-shape';
+import { line as d3line, curveMonotoneX } from 'd3-shape';
 import { extent } from 'd3-array';
 
 const P = 2; // uniform inner padding — sparklines carry no axes/labels
@@ -11,6 +11,9 @@ export interface SparklineProps {
   width?: number;   // compact by default
   height?: number;
   colorClass?: string;   // 'chart-accent' (default) | 'chart-positive' | 'chart-danger'
+  /** 'ledger': the Dashboard ledger row's spark — a neutral monotone line
+   *  whose last point alone wears the hero colour (D2). */
+  variant?: 'default' | 'ledger';
   ariaLabel?: string;
   testId?: string;
 }
@@ -24,7 +27,7 @@ export interface SparklineProps {
  */
 export default function Sparkline({
   points, mode = 'line', width = 120, height = 32,
-  colorClass = 'chart-accent', ariaLabel = 'Sparkline', testId,
+  colorClass = 'chart-accent', ariaLabel = 'Sparkline', testId, variant = 'default',
 }: SparklineProps) {
   const svgProps = {
     width, height, viewBox: `0 0 ${width} ${height}`,
@@ -68,6 +71,20 @@ export default function Sparkline({
 
   const x = scalePoint<string>().domain(points.map((p) => p.label)).range([P, width - P]);
   const px = (p: SparkPoint) => x(p.label)!;
+  if (variant === 'ledger') {
+    // Zoomed to the series (a sparkline shows shape, not length), so no fill.
+    const ly = scaleLinear().domain(dmin === dmax ? [dmin - 1, dmax + 1] : [dmin, dmax]).range([height - 4, 4]);
+    const lx = scalePoint<string>().domain(points.map((p) => p.label)).range([3, width - 5]);
+    const d = d3line<SparkPoint>().x((p) => lx(p.label)!).y((p) => ly(p.value)).curve(curveMonotoneX)(points) ?? '';
+    const last = points[points.length - 1];
+    return (
+      <svg {...svgProps}>
+        {points.length > 1 && <path className="spark-line" d={d} />}
+        <circle className="spark-end" cx={lx(last.label)} cy={ly(last.value)} r={3} />
+      </svg>
+    );
+  }
+
   const linePath = d3line<SparkPoint>().x(px).y((p) => y(p.value))(points) ?? '';
   return (
     <svg {...svgProps}>

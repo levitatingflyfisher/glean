@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import Import from '../screens/Import';
+import { renderWithUndo, entry } from './undoTestUtils';
+import type { ImportPreviewDto } from '../types';
 
 // Stub all Tauri IPC so tests run without a Tauri context
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
@@ -11,6 +13,7 @@ vi.mock('../api', () => ({
   importCommit:            vi.fn(),
   reloadStore:             vi.fn(),
   checkPdftotext:          vi.fn(),
+  getSupportedFormats:     vi.fn(),
   importFolderPreview:     vi.fn(),
   importFolderCommit:      vi.fn(),
   getPlatform:             vi.fn(),
@@ -22,6 +25,10 @@ vi.mock('../api', () => ({
   importPreviewWithCustom: vi.fn(),
   undoImportBatch:         vi.fn(),
   undoLastImport:          vi.fn(),
+  undo:                    vi.fn(),
+  redo:                    vi.fn(),
+  undoStatus:              vi.fn(),
+  lastRecordedUndoId: vi.fn(),
   listRecentImportBatches: vi.fn(),
   importAmazonOrders:      vi.fn(),
   listAmazonOrdersCount:   vi.fn(),
@@ -34,19 +41,23 @@ import * as api from '../api';
 const mockApi = vi.mocked(api);
 
 const FAKE_PREVIEW = {
+  preview_token: 'tok-chase-1',
   institution_slug: 'chase-checking',
   source_path: '/tmp/chase.csv',
   new_count: 2,
   duplicate_count: 0,
-  journal_path: '/data/2026/03-march.journal',
+  journal_paths: ['/data/2026/03-march.journal'],
   statement_dest: '/data/../statements/20260301-chase-checking.csv',
   new_transactions: [],
+  institution_account: 'assets:checking:chase',
+  statement_amounts: {},
+  statement_total: '0',
 };
 
 const FAKE_RESULT = {
   imported_count: 2,
   duplicate_count: 0,
-  journal_path: '/data/2026/03-march.journal',
+  journal_paths: ['/data/2026/03-march.journal'],
   statement_path: '/data/../statements/20260301-chase-checking.csv',
   batch_id: 'aaaaaaaa-1111-2222-3333-444444444444',
 };
@@ -58,6 +69,10 @@ beforeEach(() => {
   // Default: pdftotext is available — prevents useEffect .then() crash in tests
   // that don't explicitly set this mock.
   mockApi.checkPdftotext.mockResolvedValue(true);
+  mockApi.getSupportedFormats.mockResolvedValue({
+    csv: ['Chase Checking', 'SoFi'], pdf: ['Amex', 'Fidelity'], custom: ['My Credit Union'],
+    pdf_available: true,
+  });
   mockApi.getPlatform.mockReturnValue('linux');
   mockApi.listAllTags.mockResolvedValue([]);
   mockApi.listAccounts.mockResolvedValue([
@@ -69,7 +84,7 @@ beforeEach(() => {
   mockApi.listAmazonOrdersCount.mockResolvedValue(0);
 });
 
-function makeTx(id: string, payee: string, amount = '40.00') {
+function makeTx(id: string, payee: string, amount = '42.00') {  // made-up amount
   return {
     id, date: '2026-03-01', payee, description: null,
     reviewed: false, reviewed_by: null, auto_categorized: true,
@@ -82,6 +97,24 @@ function makeTx(id: string, payee: string, amount = '40.00') {
   };
 }
 
+describe('Import.tsx — a statement spanning months', () => {
+  it('names every month journal in the preview and in the result', async () => {
+    const months = ['/data/2025/01-january.journal', '/data/2025/02-february.journal', '/data/2025/03-march.journal'];
+    mockApi.importPreview.mockResolvedValue({ ...FAKE_PREVIEW, journal_paths: months });
+    mockApi.importCommit.mockResolvedValue({ ...FAKE_RESULT, journal_paths: months });
+    mockApi.reloadStore.mockResolvedValue(true);
+
+    render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    fireEvent.click(screen.getByText('Choose CSV File'));
+    await waitFor(() => screen.getByText('chase-checking'));
+    for (const m of months) expect(screen.getByText(m, { exact: false })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Confirm — import 2 transactions'));
+    await waitFor(() => screen.getByText('Import complete'));
+    for (const m of months) expect(screen.getByText(m, { exact: false })).toBeInTheDocument();
+  });
+});
+
 describe('Import.tsx — handleCommit', () => {
   it('shows success result even when reloadStore throws', async () => {
     mockApi.importCommit.mockResolvedValue(FAKE_RESULT);
@@ -93,7 +126,8 @@ describe('Import.tsx — handleCommit', () => {
     // We do this by calling handleCommit logic through the component render cycle.
     // Since the component starts in "no preview" state, we need to inject preview state.
     // The simplest way: expose handleCommit via a data-testid button, or trigger via
-    // the real pick flow. We'll use the latter by mocking importPreview.
+    // the real pick flow. We'll use the latter by mocking importPreview (the
+    // native side opens the file dialog).
     mockApi.importPreview.mockResolvedValue(FAKE_PREVIEW);
 
     // Click "Choose CSV File" to get into preview state
@@ -129,6 +163,14 @@ describe('PDF button', () => {
     expect(screen.getByText('Choose PDF File')).toBeInTheDocument();
   });
 
+  it('lists what the importer reads, from the backend, and what to do when a bank is missing', async () => {
+    render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    expect(await screen.findByText(/CSV: Chase Checking, SoFi/)).toBeInTheDocument();
+    expect(screen.getByText(/PDF: Amex, Fidelity/)).toBeInTheDocument();
+    expect(screen.getByText(/Your custom parsers: My Credit Union/)).toBeInTheDocument();
+    expect(screen.getByText(/Bank missing\?/)).toBeInTheDocument();
+  });
+
   it('shows pdftotext banner when unavailable', async () => {
     mockApi.checkPdftotext.mockResolvedValue(false);
     render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
@@ -138,7 +180,7 @@ describe('PDF button', () => {
     });
   });
 
-  it('asks the backend for a PDF: the page names no path', async () => {
+  it('asks the native side for a PDF when Choose PDF File is clicked', async () => {
     mockApi.checkPdftotext.mockResolvedValue(true);
     mockApi.importPreview.mockResolvedValue(FAKE_PREVIEW);
     render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
@@ -155,7 +197,7 @@ describe('Import — mobile', () => {
     await waitFor(() => expect(mockApi.importSharedFile).toHaveBeenCalled());
     expect(screen.queryByText(/Choose CSV/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Choose PDF/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Import Folder/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Import folder/i)).not.toBeInTheDocument();
   });
 
   it('shows share instructions on Android', async () => {
@@ -171,25 +213,92 @@ describe('Import — mobile', () => {
     mockApi.getPlatform.mockReturnValue('android');
     mockApi.importSharedFile.mockResolvedValue(FAKE_PREVIEW);
     render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={true} />);
+    // The native side reads the shared file; the page never sees its path.
     await waitFor(() => expect(mockApi.importSharedFile).toHaveBeenCalledWith());
+    expect(mockApi.importPreview).not.toHaveBeenCalled();
     await waitFor(() => screen.getByText('Confirm — import 2 transactions'));
   });
 });
 
 describe('Folder import', () => {
-  it('renders Import Folder button', () => {
+  it('renders Import folder button', () => {
     render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
-    expect(screen.getByText('Import Folder')).toBeInTheDocument();
+    expect(screen.getByText('Import folder')).toBeInTheDocument();
   });
 
   it('shows folder summary after folder preview', async () => {
     mockApi.importFolderPreview.mockResolvedValue({
+      preview_token: 'tok-folder-1',
       total_files: 3, ok_files: 3, error_files: 0,
       total_new: 47, total_duplicates: 5, per_file: [],
     });
     render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
-    fireEvent.click(screen.getByText('Import Folder'));
+    fireEvent.click(screen.getByText('Import folder'));
     await waitFor(() => screen.getByText(/47 new/i));
+  });
+});
+
+// ── Preview sign: the statement's own, money in + ─────────────────────────────
+describe('Import preview — amounts', () => {
+  it("shows the statement's sign under Money in/out, and the batch total", async () => {
+    const paycheck = {
+      ...makeTx('tx-pay', 'PAYROLL'),
+      postings: [
+        { account: 'assets:checking:chase', amount: '5000.00', currency: 'USD', tags: [] },
+        { account: 'income:uncategorized',  amount: '-5000.00', currency: 'USD', tags: [] },
+      ],
+    };
+    mockApi.importPreview.mockResolvedValue({
+      ...FAKE_PREVIEW, new_count: 1, new_transactions: [paycheck],
+      statement_amounts: { 'tx-pay': '5000.00' }, statement_total: '5000.00',
+    });
+    render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    fireEvent.click(screen.getByText('Choose CSV File'));
+    await waitFor(() => screen.getByText('PAYROLL'));
+
+    expect(screen.getByRole('columnheader', { name: 'Money in/out' })).toBeInTheDocument();
+    const row = screen.getByText('PAYROLL').closest('tr')!;
+    expect(row).toHaveTextContent('5000.00');
+    expect(row).not.toHaveTextContent('-5000.00');
+    expect(screen.getByText(/net change to assets:checking:chase/)).toHaveTextContent('5000.00');
+  });
+});
+
+// ── Paystub: the split, not the statement rows ──────────────────────────────
+describe('Import preview — paystub', () => {
+  it('shows every leg of the split and what happens to the bank deposit', async () => {
+    const stub = {
+      ...makeTx('tx-stub', 'Paycheck — Example Robotics Inc'),
+      date: '2026-02-27',
+      postings: [
+        { account: 'income:salary:sam',              amount: '-4000.00', currency: 'USD', tags: [] },
+        { account: 'expenses:taxes:payroll:federal', amount: '500.00',   currency: 'USD', tags: [] },
+        { account: 'assets:retirement:401k:roth',    amount: '400.00',   currency: 'USD', tags: [] },
+        { account: 'assets:checking:main',           amount: '3100.00',  currency: 'USD', tags: [] },
+      ],
+    };
+    mockApi.importPreview.mockResolvedValue({
+      ...FAKE_PREVIEW, institution_slug: 'paystub', new_count: 1, new_transactions: [stub],
+      statement_amounts: { 'tx-stub': '3100.00' }, statement_total: '3100.00',
+      paystub: {
+        provider: 'Sample payroll', pay_date: '2026-02-27', gross: '4000.00', net: '3100.00',
+        deposits: [{
+          account: 'assets:checking:main', amount: '3100.00',
+          deposit: { status: 'matched', id: 'dep-1', date: '2026-03-02', payee: 'EXAMPLE PAYROLL', journal_file: '/d/2026/03-march.journal' },
+        }],
+      },
+    });
+    render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    fireEvent.click(screen.getByText('Choose PDF File'));
+    await waitFor(() => screen.getByText(/Paystub \(Sample payroll\)/));
+
+    expect(screen.getByText('income:salary:sam')).toBeInTheDocument();
+    expect(screen.getByText('assets:retirement:401k:roth')).toBeInTheDocument();
+    expect(screen.getByText('-$4,000.00')).toBeInTheDocument();
+    expect(screen.getByTestId('paystub-deposit')).toHaveTextContent("voids the bank's deposit 2026-03-02 EXAMPLE PAYROLL");
+    // No per-row category editor: a split's legs are booked from [paystub].
+    expect(screen.queryByRole('columnheader', { name: 'Category' })).toBeNull();
+    expect(screen.getByText('Confirm — import 1 transactions')).toBeInTheDocument();
   });
 });
 
@@ -238,7 +347,8 @@ describe('Import preview — per-row tags', () => {
     await waitFor(() => expect(mockApi.importCommit).toHaveBeenCalled());
 
     const call = mockApi.importCommit.mock.calls[0];
-    const overrides = call[0] as Array<{ tx_id: string; category?: string | null; tags: string[] }>;
+    expect(call[0]).toBe(FAKE_PREVIEW.preview_token);
+    const overrides = call[1] as Array<{ tx_id: string; category?: string | null; tags: string[] }>;
     expect(overrides).toBeDefined();
     const tx1Override = overrides.find(o => o.tx_id === 'tx-1');
     expect(tx1Override).toBeDefined();
@@ -250,7 +360,7 @@ describe('Import — column mapping fallback', () => {
   const STRUCTURAL_PREVIEW = {
     headers: ['Post Date', 'Description', 'Amount'],
     sample_rows: [
-      ['2026-03-01', 'Grocery', '40.00'],
+      ['2026-03-01', 'Grocery', '42.00'],  // made-up amount
       ['2026-03-02', 'Gas',     '25.00'],
     ],
     total_rows: 2,
@@ -283,6 +393,18 @@ describe('Import — column mapping fallback', () => {
 
     await waitFor(() => screen.getByText(/Permission denied/i));
     expect(mockApi.previewCsvColumns).not.toHaveBeenCalled();
+  });
+
+  it('says an empty CSV is empty, without offering the column-mapping form', async () => {
+    // The backend's own text (GleanError::EmptyFile), as Tauri rejects with it.
+    mockApi.importPreview.mockRejectedValue('/tmp/empty.csv is empty — nothing to import');
+
+    render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    fireEvent.click(screen.getByText('Choose CSV File'));
+
+    await waitFor(() => screen.getByText(/empty\.csv is empty — nothing to import/));
+    expect(mockApi.previewCsvColumns).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Map columns for this CSV/i)).toBeNull();
   });
 
   it('after Save & Import, the normal preview grid is shown', async () => {
@@ -399,7 +521,7 @@ describe('Import preview — multi-select & bulk bar', () => {
     fireEvent.click(screen.getByText(/Confirm — import 3 transactions/i));
     await waitFor(() => expect(mockApi.importCommit).toHaveBeenCalled());
 
-    const overrides = mockApi.importCommit.mock.calls[0][0] as Array<{ tx_id: string; tags: string[] }>;
+    const overrides = mockApi.importCommit.mock.calls[0][1] as Array<{ tx_id: string; tags: string[] }>;
     const o1 = overrides.find(o => o.tx_id === 'tx-1')!;
     const o2 = overrides.find(o => o.tx_id === 'tx-2')!;
     expect(o1.tags).toEqual(['kid:robin']);
@@ -423,7 +545,43 @@ describe('Import preview — multi-select & bulk bar', () => {
   });
 });
 
-// ── Undo last import ─────────────────────────────────────────────────────────
+// ── Undo through the universal history (WP-01, persona S-5) ─────────────────
+describe('Import — undo through the universal history', () => {
+  const IMPORTED = { ...entry('imp-1', 'Imported 2 from chase.csv'), import_batch: FAKE_RESULT.batch_id };
+
+  async function commitWithHistory() {
+    mockApi.importPreview.mockResolvedValue(FAKE_PREVIEW);
+    mockApi.importCommit.mockResolvedValue(FAKE_RESULT);
+    mockApi.reloadStore.mockResolvedValue(true);
+    mockApi.undoStatus.mockResolvedValue({ undo: IMPORTED, redo: null });
+    mockApi.lastRecordedUndoId.mockResolvedValue(IMPORTED.id);
+    mockApi.undo.mockResolvedValue({ ...IMPORTED, undone: true });
+    renderWithUndo(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    fireEvent.click(screen.getByText('Choose CSV File'));
+    await waitFor(() => screen.getByText('chase-checking'));
+    fireEvent.click(screen.getByText('Confirm — import 2 transactions'));
+    await waitFor(() => screen.getByText('Import complete'));
+  }
+
+  it('Undo import undoes exactly this import’s history entry, not the batch strip', async () => {
+    await commitWithHistory();
+    fireEvent.click(screen.getByRole('button', { name: /Undo import/i }));
+    await waitFor(() => expect(mockApi.undo).toHaveBeenCalledWith('imp-1'));
+    expect(mockApi.undoImportBatch).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByText(/Undone.*2 transactions.*Redo/i)).toBeInTheDocument());
+  });
+
+  it('a refused undo (a newer change on top) leaves the result card and writes nothing', async () => {
+    await commitWithHistory();
+    mockApi.undo.mockRejectedValue('Not undoing: a later change is in the way');
+    fireEvent.click(screen.getByRole('button', { name: /Undo import/i }));
+    await waitFor(() => expect(mockApi.undo).toHaveBeenCalled());
+    expect(screen.getByText('Import complete')).toBeInTheDocument();
+    expect(mockApi.undoImportBatch).not.toHaveBeenCalled();
+  });
+});
+
+// ── Undo last import (no history entry to name: the batch strip) ─────────────
 describe('Import — undo last import', () => {
   async function commitSuccessfully() {
     mockApi.importPreview.mockResolvedValue(FAKE_PREVIEW);
@@ -522,24 +680,97 @@ describe('Import — Amazon order history', () => {
   });
 });
 
-// ── The native side opens every dialog ──────────────────────────────────────
-describe('Import — native dialogs', () => {
-  it('a cancelled file dialog leaves the screen as it was', async () => {
-    mockApi.importPreview.mockResolvedValueOnce(FAKE_PREVIEW).mockResolvedValueOnce(null);
+// ── WP-31d ───────────────────────────────────────────────────────────────────
+// Confirming an import twice would append the batch twice. The button is
+// replaced by "Processing…" once the commit starts, but that only helps AFTER
+// a re-render — two clicks in the same tick both reach the handler.
+describe('Import confirm is not double-fired', () => {
+  it('import_confirm_disabled_while_in_flight', async () => {
+    mockApi.importPreview.mockResolvedValue(FAKE_PREVIEW);
+    mockApi.reloadStore.mockResolvedValue(false);
+    let release!: (r: typeof FAKE_RESULT) => void;
+    mockApi.importCommit.mockReturnValue(
+      new Promise<typeof FAKE_RESULT>(res => { release = res; })
+    );
+
     render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
     fireEvent.click(screen.getByText('Choose CSV File'));
     await waitFor(() => screen.getByText('chase-checking'));
+
+    const confirm = screen.getByText('Confirm — import 2 transactions');
+    await act(async () => { confirm.click(); confirm.click(); });
+
+    expect(mockApi.importCommit).toHaveBeenCalledTimes(1);
+
+    await act(async () => { release(FAKE_RESULT); });
+    await waitFor(() => screen.getByText('Import complete'));
+  });
+});
+
+// ── WP-31a: the preview→commit handoff ───────────────────────────────────────
+// There is one pending slot in the backend and the commands run concurrently,
+// so two previews can finish in either order and the slot need not hold the one
+// the user is reading. The commit therefore names its preview by token, and the
+// backend refuses anything else rather than writing a file nobody looked at.
+describe('Import — the commit names the preview it is showing', () => {
+  it('sends the token of the preview on screen, not the first one previewed', async () => {
+    mockApi.reloadStore.mockResolvedValue(false);
+    mockApi.importCommit.mockResolvedValue(FAKE_RESULT);
+    mockApi.importPreview
+      .mockResolvedValueOnce({ ...FAKE_PREVIEW, preview_token: 'tok-first' })
+      .mockResolvedValueOnce({
+        ...FAKE_PREVIEW, preview_token: 'tok-second', institution_slug: 'amex-card',
+      });
+
+    render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+
     fireEvent.click(screen.getByText('Choose CSV File'));
-    await waitFor(() => expect(mockApi.importPreview).toHaveBeenCalledTimes(2));
-    expect(mockApi.importPreview).toHaveBeenLastCalledWith('csv');
+    await waitFor(() => screen.getByText('chase-checking'));
+    fireEvent.click(screen.getByText('Choose CSV File'));
+    await waitFor(() => screen.getByText('amex-card'));
+
+    fireEvent.click(screen.getByText('Confirm — import 2 transactions'));
+    await waitFor(() => expect(mockApi.importCommit).toHaveBeenCalled());
+    expect(mockApi.importCommit.mock.calls[0][0]).toBe('tok-second');
+  });
+
+  it('a refused stale commit says why and leaves the preview on screen', async () => {
+    mockApi.importPreview.mockResolvedValue(FAKE_PREVIEW);
+    mockApi.importCommit.mockRejectedValue(
+      new Error('preview is stale — open the file again'),
+    );
+
+    render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    fireEvent.click(screen.getByText('Choose CSV File'));
+    await waitFor(() => screen.getByText('chase-checking'));
+
+    fireEvent.click(screen.getByText('Confirm — import 2 transactions'));
+
+    await waitFor(() => screen.getByText('preview is stale — open the file again'));
+    // Nothing was written, so nothing may claim it was …
+    expect(screen.queryByText('Import complete')).not.toBeInTheDocument();
+    // … and the preview stays up, because re-picking the file is the next move
+    // and a screen that cleared itself would hide what was refused.
     expect(screen.getByText('chase-checking')).toBeInTheDocument();
   });
 
-  it('a cancelled folder dialog shows no summary', async () => {
-    mockApi.importFolderPreview.mockResolvedValue(null);
+  // The other half of the same problem: don't let two previews start at all.
+  // `disabled` only exists after a re-render, so both clicks in one tick reach
+  // the handler; the gate is the ref inside `useBusy`.
+  it('import_pick_disabled_while_in_flight', async () => {
+    // The native file dialog is open for as long as importPreview is pending.
+    let release!: (p: ImportPreviewDto) => void;
+    mockApi.importPreview.mockReturnValue(new Promise<ImportPreviewDto>(res => { release = res; }));
+
     render(<Import period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
-    fireEvent.click(screen.getByText('Import Folder'));
-    await waitFor(() => expect(mockApi.importFolderPreview).toHaveBeenCalledWith());
-    expect(screen.queryByText(/ new/i)).not.toBeInTheDocument();
+    const choose = screen.getByText('Choose CSV File');
+    await act(async () => { choose.click(); choose.click(); });
+
+    expect(mockApi.importPreview).toHaveBeenCalledTimes(1);
+    expect(choose).toBeDisabled();
+
+    await act(async () => { release(FAKE_PREVIEW); });
+    await waitFor(() => screen.getByText('chase-checking'));
+    expect(mockApi.importPreview).toHaveBeenCalledTimes(1);
   });
 });

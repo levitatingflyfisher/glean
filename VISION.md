@@ -85,7 +85,7 @@ feature. Each is grounded in the code and recorded as an ADR.
 A guiding light has to tell the truth about where the light reaches. This code
 and its comments were written by an AI assistant; treat them as *what currently
 exists*, offered with gratitude and a grain of salt — not as gospel, and not as
-guaranteed-correct. Verify a claim before you rely on it. As of v0.1.x:
+guaranteed-correct. Verify a claim before you rely on it. As of v0.2.x:
 
 **Real, tested, load-bearing:**
 - The import spine — detect → parse → categorize → dedup → preview → commit —

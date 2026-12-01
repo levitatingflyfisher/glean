@@ -42,14 +42,15 @@ pub fn parse_csv_with_config(
     // remainder to the csv crate's header detector.
     let trimmed_text = skip_leading_rows(csv_text, config.skip_rows as usize);
 
-    let mut rdr = csv::ReaderBuilder::new()
-        .has_headers(true)
-        .flexible(true)
-        .from_reader(trimmed_text.as_bytes());
+    // `skip_rows` lines were stripped above, so the row iterator is told to
+    // number the rows against the file the user actually has.
+    let mut rows = crate::importer::parsers::csv_common::csv_rows_from_text(
+        &trimmed_text, /*trim_headers*/ false, /*flexible*/ true, config.skip_rows as usize,
+    );
 
     // Look up column indices by name. Both debit/credit and amount paths
     // use the same header-lookup helper to keep error messages uniform.
-    let headers: Vec<String> = rdr.headers()
+    let headers: Vec<String> = rows.headers()
         .map_err(|e| GleanError::CsvError(e.to_string()))?
         .iter()
         .map(|s| s.trim().to_string())
@@ -72,11 +73,13 @@ pub fn parse_csv_with_config(
     };
 
     let mut records = Vec::new();
-    // raw_row is 1-indexed w.r.t. the *original* file (header + skipped + data).
-    let header_line = config.skip_rows as usize + 1;
-    for (i, result) in rdr.records().enumerate() {
-        let row = result.map_err(|e| GleanError::CsvError(e.to_string()))?;
-        let raw_row = header_line + 1 + i;  // first data row in original file
+    for csv_row in rows {
+        let csv_row = csv_row?;
+        let row = &csv_row.record;
+        // Both numbers are 1-indexed w.r.t. the *original* file (skipped rows +
+        // header + data): the iterator counts the header it can see as row 1,
+        // and `skip_rows` lines came before that.
+        let raw_row = csv_row.row_num + config.skip_rows as usize;
 
         let date_str = row.get(date_idx).unwrap_or("").trim();
         let date = NaiveDate::parse_from_str(date_str, &config.date_format)
@@ -150,7 +153,7 @@ pub fn parse_csv_with_config(
             }
         };
 
-        records.push(ImportRecord { date, payee, amount, raw_row });
+        records.push(ImportRecord { date, payee, amount, raw_row, source_line: csv_row.line, notes: None });
     }
 
     Ok(records)

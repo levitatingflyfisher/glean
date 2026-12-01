@@ -43,11 +43,18 @@ use std::str::FromStr;
 pub struct ToBeBudgetedStatus {
     /// "YYYY-MM" — the target month this figure applies to.
     pub month: String,
-    /// Running income from earliest..month, positive (hledger credit-sign flipped).
+    /// Running income from earliest..month, positive (hledger credit-sign
+    /// flipped), as booked: a gross-booked paycheck counts its gross.
     pub income: Decimal,
+    /// Running amount pay withheld before it reached the budget (taxes, a
+    /// 401k, an HSA), earliest..month: envelopes that fill and spend
+    /// themselves, taken off the top. Zero for a household that books only
+    /// net deposits.
+    pub withheld: Decimal,
     /// Running sum of every envelope's effective allocation, earliest..month.
     pub allocated: Decimal,
-    /// `income − allocated`. Positive = left to assign; negative = over-allocated.
+    /// `income − withheld − allocated`. Positive = left to assign; negative =
+    /// over-allocated.
     pub available: Decimal,
     /// Classification of `available` for UI coloring.
     pub state: TBBState,
@@ -77,6 +84,19 @@ pub enum TBBState {
 /// upstream.
 pub fn compute_to_be_budgeted(
     income_by_month: &HashMap<String, Decimal>,
+    config: &GleanConfig,
+    month: &str,
+) -> ToBeBudgetedStatus {
+    compute_to_be_budgeted_from_pay(income_by_month, &HashMap::new(), config, month)
+}
+
+/// [`compute_to_be_budgeted`] with income as booked and what pay withheld
+/// (`withheld_by_month`, positive) filling its own envelopes off the top:
+/// `available = income − withheld − allocated`. For a gross-booked paycheck
+/// that is take-home − allocated, the same as booking the net deposit.
+pub fn compute_to_be_budgeted_from_pay(
+    income_by_month: &HashMap<String, Decimal>,
+    withheld_by_month: &HashMap<String, Decimal>,
     config: &GleanConfig,
     month: &str,
 ) -> ToBeBudgetedStatus {
@@ -118,6 +138,7 @@ pub fn compute_to_be_budgeted(
     // allocations. We bail out of the loop once we pass the target month to
     // guard against any bad data that would cause runaway iteration.
     let mut income = Decimal::ZERO;
+    let mut withheld = Decimal::ZERO;
     let mut allocated = Decimal::ZERO;
     let mut cur = (start_y, start_m);
     loop {
@@ -125,16 +146,20 @@ pub fn compute_to_be_budgeted(
         if let Some(v) = income_by_month.get(&key) {
             income += *v;
         }
+        if let Some(v) = withheld_by_month.get(&key) {
+            withheld += *v;
+        }
         allocated += sum_effective_allocations_for_month(config, &key);
         if cur == (ty, tm) { break; }
         cur = next_month(cur.0, cur.1);
     }
 
-    let available = income - allocated;
+    let available = income - withheld - allocated;
     let state = classify(available);
     ToBeBudgetedStatus {
         month: month.to_string(),
         income,
+        withheld,
         allocated,
         available,
         state,
@@ -190,6 +215,7 @@ fn zero_result(month: &str) -> ToBeBudgetedStatus {
     ToBeBudgetedStatus {
         month: month.to_string(),
         income: Decimal::ZERO,
+        withheld: Decimal::ZERO,
         allocated: Decimal::ZERO,
         available: Decimal::ZERO,
         state: TBBState::Budgeted,
@@ -202,7 +228,7 @@ use super::{next_month, parse_month_key};
 mod tests {
     use super::*;
     use crate::models::config::{
-        CurrencyConfig, Envelope, EnvelopeConfig, ImportConfig, SyncConfig, TithingConfig,
+        CurrencyConfig, Envelope, EnvelopeConfig, ImportConfig, SyncConfig, TithingConfig, VoidConfig,
     };
     use rust_decimal_macros::dec;
 
@@ -212,6 +238,7 @@ mod tests {
                 base_accounts: vec![],
                 exclude_accounts: vec![],
                 rate: 0.10,
+                paid_accounts: vec!["expenses:giving:tithing".into()],
             },
             sync: SyncConfig {
                 journal_dir: ".".into(),
@@ -222,9 +249,16 @@ mod tests {
             import: ImportConfig::default(),
             rules: vec![],
             currency: CurrencyConfig::default(),
+            void: VoidConfig::default(),
             envelopes,
             envelope_allocations: allocs,
             recurring: vec![],
+            undo: Default::default(),
+            paystub: Default::default(),
+            spread: Default::default(),
+            views: Vec::new(),
+            buckets: Default::default(),
+            safe_to_spend: Default::default(),
         }
     }
 

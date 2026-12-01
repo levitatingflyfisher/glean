@@ -1,0 +1,97 @@
+    EARNINGS STATEMENT
+
+
+    EMPLOYER:                                                                                                                                    ADVICE OF DEPOSIT
+    Example Robotics Inc
+    1 Example Plaza
+    Exampleton, State 00000
+    Phone: +1 (555) 000-0000
+
+
+                                                                                          ECK                                               PAY PERIOD:
+                                                                                         H
+                                                                                                                                            7/11/2026 - 7/24/2026
+
+    PAID TO:
+                                                                                       T            A C                                     PAY DATE:
+                                                                                                                                            7/31/2026
+    Jordan Q Sample
+    100 Example Lane
+    Springfield, State 00000
+                                                                                  S N O                                                     GROSS PAY:
+                                                                                                                                            $4,151.75
+    SSN: ...0000                                                                                                                            NET PAY:
+                                                                                                                                            $1,048.75
+
+
+
+    TIME OFF                                         USED                    ACCRUED                    BALANCE       SUMMARY               CURRENT                             YTD
+
+    Paid Sick and Safe Leave                         0.00 hours                 0.00 hours             56.00 hours    Gross Pay           $4,151.75                 $41,517.50
+
+    Voting Time                                      0.00 hours                          -               Unlimited    Imputed Pay             $1.50                     $15.00
+
+    EARNINGS                     RATE         CURRENT              CURRENT          YTD HOURS               YTD       Deductions          $2,060.00                 $20,600.00
+                                                HOURS               PERIOD                               AMOUNT
+                                                                                                                      Taxes               $1,041.50                 $10,415.00
+    Salary                           -               0.0000         $4,000.00              0.0000       $60,000.00
+                                                                                                                      Net Pay             $1,048.75                 $10,487.50
+    Expense                          -               0.0000           $150.25              0.0000          $150.25
+    Reimbursement                                                                                                     Acct# ...999 Trace: $1,048.75                 $10,487.50
+    (Taxable)                                                                                                         000000000000000
+
+    Life                             -               0.0000             $1.50              0.0000           $30.00
+    Deductions
+    (Imputed-
+    Earning)
+
+    RSU Exercise                     -               0.0000             $0.00              0.0000        $2,000.00
+    Income
+
+
+
+
+    EMPLOYEE TAXES                                   CURRENT PERIOD                           YTD AMOUNT
+
+    Social Security Tax - Employee                           $257.32                           $2,573.20
+
+    Federal Income Tax                                       $540.00                           $5,400.00
+
+    Medicare Tax - Employee                                   $60.18                             $601.80
+
+    Colorado Paid Family and                                  $18.00                             $180.00
+    Medical Leave - Employee
+
+    Colorado State Tax                                       $166.00                           $1,660.00
+
+
+
+
+    DEDUCTIONS                 CURRENT EMP.           CURRENT CO.               YTD EMP.            YTD CO.
+                                 DEDUCTION           CONTRIBUTION              DEDUCTION        CONTRIBUTION
+
+    HSA                            $250.00                $0.00                $2,500.00              $0.00
+
+    Legal Aid                        $8.00                $0.00                   $80.00              $0.00
+    Deductions
+
+    Voluntary Life                  $12.00                $0.00                  $120.00              $0.00
+    Deductions
+
+    Long Term                        $0.00                $4.00                    $0.00             $40.00
+    Disability
+    Deductions
+
+    Medical                         $40.00              $500.00                  $400.00          $5,000.00
+    Deductions
+
+    Roth 401(K) - FIDELITY       $1,000.00                $0.00               $10,000.00              $0.00
+    Plan
+
+    After Tax 401(K) -             $750.00                $0.00                $7,500.00              $0.00
+    FIDELITY Plan
+
+
+
+
+Paystub generated by                                                             PAYSTUB ID: 000000000000000000000000                                                www.rippling.com

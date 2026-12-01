@@ -195,6 +195,54 @@ Transaction Date,Description,Amount
 }
 
 #[test]
+fn b_20_generic_numbers_rows_against_the_original_file() {
+    // B-20: the generic parser strips `skip_rows` banner lines before parsing,
+    // so both of its numbers have to be mapped back onto the file the user has
+    // — and they are different numbers. The blank line is what separates them:
+    // the second CORNER GROCERY/TARGET row is the 5th *record* of the original file and
+    // sits on its 6th *line*.
+    let csv = "\
+Thank you for banking with us!
+Please review carefully.
+Transaction Date,Description,Amount
+2026-03-01,CORNER GROCERY,125.00
+
+2026-03-02,TARGET,50.00
+";
+    let mut config = amount_col_config();
+    config.skip_rows = 2;
+    let records = parse_csv_with_config(csv, &config).unwrap();
+    assert_eq!(records.len(), 2);
+
+    assert_eq!(records[0].payee, "CORNER GROCERY");
+    assert_eq!(records[0].raw_row, 4);
+    assert_eq!(records[0].source_line, 4);
+
+    assert_eq!(records[1].payee, "TARGET");
+    assert_eq!(records[1].raw_row, 5, "the 5th row of the original file");
+    assert_eq!(records[1].source_line, 6, "but its 6th physical line");
+}
+
+#[test]
+fn b_20_generic_row_errors_quote_the_record_number() {
+    // The other half of the pair: `row {n}` in a parse error stays the record
+    // number counted against the original file, banner rows included.
+    let csv = "\
+Thank you for banking with us!
+Please review carefully.
+Transaction Date,Description,Amount
+2026-03-01,CORNER GROCERY,125.00
+
+2026-03-02,TARGET,not-a-number
+";
+    let mut config = amount_col_config();
+    config.skip_rows = 2;
+    let err = parse_csv_with_config(csv, &config).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("row 5"), "expected the record number, got: {msg}");
+}
+
+#[test]
 fn generic_description_column_concatenated_with_payee() {
     let csv = "\
 Transaction Date,Description,Memo,Amount

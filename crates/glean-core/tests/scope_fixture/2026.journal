@@ -1,0 +1,40 @@
+2026-01-02 * Market
+    ; glean-id: 00000000-0000-4000-a000-000000000105
+    expenses:food:groceries                        $70.00  ; trip:alps
+    expenses:household                             $30.00  ; trip:alps
+    liabilities:credit:amex                      -$100.00  ; trip:alps
+
+2026-01-03 * Train
+    ; glean-id: 00000000-0000-4000-a000-000000000106
+    expenses:transportation:train                  $25.00  ; trip:alps
+    assets:checking                               -$25.00
+
+2026-01-05 * Payroll
+    ; glean-id: 00000000-0000-4000-a000-000000000107
+    assets:checking                              $3000.00
+    income:salary                               -$3000.00
+
+2026-01-06 * Groceries
+    ; glean-id: 00000000-0000-4000-a000-000000000108
+    expenses:food:groceries                       $200.00
+    liabilities:credit:amex                      -$200.00
+
+2026-01-07 * 401k
+    ; glean-id: 00000000-0000-4000-a000-000000000109
+    expenses:retirement:401k                      $300.00
+    assets:checking                              -$300.00
+
+2026-01-08 * Amex payment
+    ; glean-id: 00000000-0000-4000-a000-000000000110
+    liabilities:credit:amex                      $1000.00
+    assets:checking                             -$1000.00
+
+2026-01-09 * Souvenir money from a friend
+    ; glean-id: 00000000-0000-4000-a000-000000000111
+    assets:checking                                $40.00  ; trip:alps
+    income:gifts                                  -$40.00  ; trip:alps
+
+2026-02-01 * Coffee
+    ; glean-id: 00000000-0000-4000-a000-000000000112
+    expenses:food:coffee                            $5.00  ; kid:emma
+    assets:cash                                    -$5.00  ; kid:emma

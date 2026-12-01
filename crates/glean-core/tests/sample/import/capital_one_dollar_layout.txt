@@ -1,0 +1,12 @@
+Capital One
+
+Venture Card
+
+Statement Period: January 01, 2026 - January 31, 2026
+
+Transactions
+
+Date          Description                                      Amount
+
+01/03/2026    AMAZON.COM                                       $47.83
+01/05/2026    WHOLE FOODS MARKET                               $62.41

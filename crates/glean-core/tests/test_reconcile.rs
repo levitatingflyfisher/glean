@@ -425,3 +425,220 @@ fn marker_is_written_to_correct_month_file_based_on_as_of() {
     let march = fs::read_to_string(dir.path().join("2026/03-march.journal")).unwrap();
     assert_eq!(march, journal);
 }
+
+// ── C-04 / A-STORE-6: hierarchical (subtree) balances ──────────────────────
+
+#[test]
+fn c_04_parent_account_balance_includes_the_subtree() {
+    // Report C:C-04. hledger's `bal assets:checking` sums the account AND its
+    // children; glean's `WHERE p.account = ?1` summed only the direct postings,
+    // so a parent with none reconciled against zero.
+    let journal = "2026-01-05 * Deposit to parent account
+    ; glean-id: cccccccc-0004-4004-a004-000000000001
+    assets:checking                $100.00
+    income:salary                 -$100.00
+
+2026-01-06 * Deposit to sub-account
+    ; glean-id: cccccccc-0004-4004-a004-000000000002
+    assets:checking:chase          $900.00
+    income:salary                 -$900.00
+";
+    let dir      = scaffold(journal, 2026, 1, "january");
+    let store    = GleanStore::from_dir(dir.path()).unwrap();
+    let as_of    = NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+
+    assert_eq!(
+        store.get_account_balance("assets:checking", as_of).unwrap(),
+        dec!(1000.00),
+        "a parent account must sum its own postings plus its subtree"
+    );
+    assert_eq!(
+        store.get_account_balance("assets:checking:chase", as_of).unwrap(),
+        dec!(900.00),
+        "a leaf account is unchanged"
+    );
+    assert_eq!(
+        store.get_account_balance("assets", as_of).unwrap(),
+        dec!(1000.00),
+        "a parent with no direct postings must not reconcile against zero"
+    );
+}
+
+#[test]
+fn c_04_subtree_match_is_on_a_full_segment_not_a_prefix() {
+    // `assets:checkingX` is a different account, not a child of
+    // `assets:checking`; the `:` in the LIKE pattern keeps it out.
+    let journal = "2026-01-05 * Real account
+    ; glean-id: cccccccc-0004-4004-a004-000000000003
+    assets:checking                $100.00
+    income:salary                 -$100.00
+
+2026-01-06 * Look-alike account
+    ; glean-id: cccccccc-0004-4004-a004-000000000004
+    assets:checkingX               $700.00
+    income:salary                 -$700.00
+";
+    let dir   = scaffold(journal, 2026, 1, "january");
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    assert_eq!(
+        store
+            .get_account_balance("assets:checking", NaiveDate::from_ymd_opt(2026, 1, 31).unwrap())
+            .unwrap(),
+        dec!(100.00),
+        "assets:checkingX must not be counted under assets:checking"
+    );
+}
+
+#[test]
+fn a_store_6_unreconciled_since_sees_drift_on_a_child_account() {
+    // Report A:A-STORE-6 — the `unreconciled_since` half of C-04. Reconciling
+    // `assets:checking` and then posting to `assets:checking:chase` left the
+    // drift invisible.
+    let journal = "2026-03-01 * Opening
+    ; glean-id: cccccccc-0006-4006-a006-000000000001
+    assets:checking                $500.00
+    income:salary                 -$500.00
+";
+    let dir = scaffold(journal, 2026, 3, "march");
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    store
+        .reconcile_account(
+            "assets:checking",
+            NaiveDate::from_ymd_opt(2026, 3, 31).unwrap(),
+            dec!(500.00),
+        )
+        .unwrap();
+
+    // Drift lands on a CHILD of the reconciled account.
+    fs::write(
+        dir.path().join("2026").join("04-april.journal"),
+        "2026-04-05 * Coffee on the sub-account
+    ; glean-id: cccccccc-0006-4006-a006-000000000002
+    expenses:food:coffee             $7.00
+    assets:checking:chase           -$7.00
+",
+    )
+    .unwrap();
+
+    let store2 = GleanStore::from_dir(dir.path()).unwrap();
+    assert_eq!(
+        store2.unreconciled_since("assets:checking").unwrap(),
+        dec!(-7.00),
+        "drift on a child account must be visible when reconciling the parent"
+    );
+}
+
+// ── reconcile_check: the diagnosis behind `glean reconcile` ─────────────────
+
+const CHECK_JOURNAL: &str = "2026-03-01 * Opening balance
+    ; glean-id: 22222222-2222-4222-a222-222222222200
+    assets:checking:chase         $1000.00
+    equity:opening               -$1000.00
+
+2026-03-10 ! Corner Grocery
+    ; glean-id: 22222222-2222-4222-a222-222222222201
+    expenses:uncategorized         $127.43  ; made-up amount
+    assets:checking:chase         -$127.43  ; made-up amount
+
+2026-03-12 * Paycheck
+    ; glean-id: 22222222-2222-4222-a222-222222222202
+    assets:checking:chase         $2000.00
+    income:salary                -$2000.00
+
+2026-03-20 ! AMZN Mktp
+    ; glean-id: 22222222-2222-4222-a222-222222222203
+    expenses:uncategorized          $45.00
+    liabilities:credit:amex        -$45.00
+
+2026-04-02 ! Shell Oil
+    ; glean-id: 22222222-2222-4222-a222-222222222204
+    expenses:uncategorized          $40.00
+    assets:checking:chase          -$40.00
+
+2026-04-20 * Later
+    ; glean-id: 22222222-2222-4222-a222-222222222205
+    expenses:uncategorized          $1.00
+    assets:checking:chase          -$1.00
+";
+
+fn d31() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 3, 31).unwrap()
+}
+
+#[test]
+fn reconcile_check_agrees_and_writes_nothing() {
+    let dir = scaffold(CHECK_JOURNAL, 2026, 3, "march");
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    let c = store.reconcile_check("assets:checking:chase", d31(), dec!(2872.57)).unwrap(); // made-up amount
+    assert!(c.matches);
+    assert_eq!(c.ledger, dec!(2872.57)); // made-up amount
+    assert_eq!(c.difference, Decimal::ZERO);
+    assert!(store.last_reconciliation("assets:checking:chase").unwrap().is_none(), "a check never writes");
+}
+
+#[test]
+fn reconcile_check_names_pending_rows_and_rows_just_after_the_date() {
+    let dir = scaffold(CHECK_JOURNAL, 2026, 3, "march");
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    // The bank's statement already has the Shell charge (posted 2026-03-31):
+    // 2872.57 − 40.00. // made-up amount
+    let c = store.reconcile_check("assets:checking:chase", d31(), dec!(2832.57)).unwrap(); // made-up amount
+    assert!(!c.matches);
+    assert_eq!(c.difference, dec!(40.00), "ledger − statement, raw");
+    let pending: Vec<_> = c.pending.iter().map(|r| r.payee.as_str()).collect();
+    assert_eq!(pending, vec!["Corner Grocery"], "unreviewed rows on or before the date, this account only");
+    assert_eq!(c.pending[0].amount, dec!(-127.43)); // made-up amount
+    assert!(!c.pending[0].explains);
+    let after: Vec<_> = c.after.iter().map(|r| (r.payee.as_str(), r.explains)).collect();
+    assert_eq!(after, vec![("Shell Oil", true)], "a row dated within 7 days after; it alone explains the gap; 04-20 is too late");
+}
+
+#[test]
+fn reconcile_check_flags_a_row_in_the_balance_that_alone_explains_the_gap() {
+    let dir = scaffold(CHECK_JOURNAL, 2026, 3, "march");
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    // Statement never saw the Corner Grocery charge: ledger is 127.43 lower. // made-up amount
+    let c = store.reconcile_check("assets:checking:chase", d31(), dec!(3000.00)).unwrap();
+    assert_eq!(c.difference, dec!(-127.43)); // made-up amount
+    assert!(c.pending[0].explains, "the pending Corner Grocery row is exactly the difference");
+}
+
+#[test]
+fn reconcile_check_refuses_an_unknown_account_and_a_category() {
+    let dir = scaffold(CHECK_JOURNAL, 2026, 3, "march");
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    let err = store.reconcile_check("assets:checking:chsae", d31(), dec!(0)).unwrap_err();
+    assert!(matches!(err, GleanError::NotFound(_)), "{err:?}");
+    let err = store.reconcile_check("expenses:uncategorized", d31(), dec!(0)).unwrap_err();
+    assert!(matches!(err, GleanError::ValidationError(_)), "{err:?}");
+    // A parent tree that has children is an account.
+    assert!(store.reconcile_check("assets:checking", d31(), dec!(2872.57)).unwrap().matches); // made-up amount
+}
+
+#[test]
+fn reconcile_check_reports_the_last_marker() {
+    let dir = scaffold(CHECK_JOURNAL, 2026, 3, "march");
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let mid = NaiveDate::from_ymd_opt(2026, 3, 11).unwrap();
+    store.reconcile_account("assets:checking:chase", mid, dec!(872.57)).unwrap(); // made-up amount
+    let c = store.reconcile_check("assets:checking:chase", d31(), dec!(1)).unwrap();
+    assert_eq!(c.last, Some((mid, dec!(872.57)))); // made-up amount
+    assert!(c.pending.is_empty(), "the Corner Grocery row is before the last marker — already reconciled");
+}
+
+#[test]
+fn balance_sheet_as_of_lists_each_asset_and_liability_account() {
+    let dir = scaffold(CHECK_JOURNAL, 2026, 3, "march");
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    let rows = store.balance_sheet_as_of(d31()).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("assets:checking:chase".to_string(), dec!(2872.57)), // made-up amount
+            ("liabilities:credit:amex".to_string(), dec!(-45.00)),
+        ]
+    );
+    // Before an account's first posting, it is not listed.
+    let early = store.balance_sheet_as_of(NaiveDate::from_ymd_opt(2026, 3, 15).unwrap()).unwrap();
+    assert_eq!(early, vec![("assets:checking:chase".to_string(), dec!(2872.57))]); // made-up amount
+}

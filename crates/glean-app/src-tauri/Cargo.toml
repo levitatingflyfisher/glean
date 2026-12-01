@@ -1,6 +1,6 @@
 [package]
 name = "glean-app"
-version = "0.1.0"
+version = "0.2.0"
 description = "Glean: a local-first family finance app over plain-text journals you own"
 authors = ["OpenHearth Development"]
 edition = "2021"
@@ -30,3 +30,8 @@ rust_decimal        = { version = "1", features = ["serde-with-str"] }
 uuid                = { version = "1", features = ["v4", "serde"] }
 dirs                = "5"
 
+
+[dev-dependencies]
+# `test` adds tauri::test (a mock runtime + IPC driver) — no extra crates.
+tauri    = { version = "2", features = ["test"] }
+tempfile = "3"

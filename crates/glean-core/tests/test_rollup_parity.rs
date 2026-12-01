@@ -21,26 +21,31 @@ fn build_synthetic_fixture(num_txns: usize) -> (Vec<Account>, Vec<Transaction>) 
             name: "assets:checking".into(),
             flags: GleanAccountFlags { is_budgeted: true, is_trackable: true },
             owner: Some("family".into()),
+            kind: None,
         },
         Account {
             name: "assets:retirement:401k".into(),
             flags: GleanAccountFlags { is_budgeted: false, is_trackable: true },
             owner: Some("family".into()),
+            kind: None,
         },
         Account {
             name: "assets:untracked:house".into(),
             flags: GleanAccountFlags { is_budgeted: false, is_trackable: false },
             owner: None,
+            kind: None,
         },
         Account {
             name: "liabilities:credit-card".into(),
             flags: GleanAccountFlags { is_budgeted: true, is_trackable: true },
             owner: None,
+            kind: None,
         },
         Account {
             name: "expenses:retirement:contrib".into(),
             flags: GleanAccountFlags { is_budgeted: false, is_trackable: true },
             owner: None,
+            kind: None,
         },
     ];
 
@@ -90,7 +95,7 @@ fn build_synthetic_fixture(num_txns: usize) -> (Vec<Account>, Vec<Transaction>) 
                 ]
             }
             8 => {
-                // Refund (negative expense) to verify positive-only filter parity.
+                // Refund (negative expense): nets against its category.
                 let cents = 100 + (r % 5_000) as i64;
                 let amt = Decimal::new(cents, 2);
                 vec![
@@ -188,19 +193,30 @@ fn naive_spending_by_year(conn: &Connection, year: i32) -> Vec<(String, Decimal)
         .unwrap()
         .filter_map(|r| r.ok())
         .collect();
+    // A refund nets against its category; a category that nets to zero or
+    // below is dropped; ties order by name.
     let mut map: HashMap<String, Decimal> = HashMap::new();
     for (acct, s) in rows {
         if let Ok(d) = Decimal::from_str(&s) {
-            if d <= Decimal::ZERO {
-                continue;
-            }
             let cat = acct.splitn(3, ':').take(2).collect::<Vec<_>>().join(":");
             *map.entry(cat).or_insert(Decimal::ZERO) += d;
         }
     }
-    let mut out: Vec<_> = map.into_iter().collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut out: Vec<_> = map.into_iter().filter(|(_, d)| *d > Decimal::ZERO).collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
+}
+
+/// The same journal read with the Spread out basis and nothing tagged, which
+/// runs the reports' plain income-statement queries: the ones the packed
+/// ledger mirrors.
+fn spread() -> glean_core::scope::Scope {
+    glean_core::scope::Scope::default().with_basis(glean_core::scope::Basis::Spread)
+}
+
+/// Pair each transaction with no transaction-level tags, as the parser would.
+fn untagged(txns: &[Transaction]) -> Vec<(Transaction, Vec<String>)> {
+    txns.iter().cloned().map(|t| (t, Vec::new())).collect()
 }
 
 #[test]
@@ -240,7 +256,7 @@ fn streaming_and_packed_rollups_match_naive_decimal_bit_exact_on_5000_postings()
     let (accounts, txns) = build_synthetic_fixture(2500); // 5,000 postings
     let conn = Connection::open_in_memory().unwrap();
     initialize_schema(&conn).unwrap();
-    sync_parsed_to_cache(&conn, &txns, &accounts).unwrap();
+    sync_parsed_to_cache(&conn, &untagged(&txns), &accounts).unwrap();
 
     let packed = PackedLedger::from_connection(&conn).unwrap();
     assert_eq!(packed.len(), 5000);
@@ -264,7 +280,7 @@ fn streaming_and_packed_rollups_match_naive_decimal_bit_exact_on_5000_postings()
         assert_eq!(packed_monthly[k].to_string(), v.to_string());
     }
 
-    // Spending by year (includes non-budgeted exclusion + negative refund exclusion).
+    // Spending by year (non-budgeted accounts excluded, refunds netted).
     let ref_spend = naive_spending_by_year(&conn, 2026);
     let sql_spend = queries::spending_by_year(&conn, 2026).unwrap();
     let packed_spend = packed.spending_by_year(2026);
@@ -296,11 +312,85 @@ fn streaming_and_packed_rollups_match_naive_decimal_bit_exact_on_5000_postings()
         queries::sum_postings_for_year(&conn, "income:", 2026, false).unwrap(),
         packed.sum_postings_for_year("income:", 2026, false)
     );
-    assert_eq!(queries::net_worth_balances(&conn).unwrap(), packed.net_worth_balances());
+    for bound in ["2026-01-01", "2026-03-15", "2026-07-01", "2027-01-01", "9999-99-99"] {
+        assert_eq!(
+            queries::net_worth_balances(&conn, bound).unwrap(),
+            packed.net_worth_balances(bound),
+            "net worth before {bound}"
+        );
+    }
     assert_eq!(
         queries::account_balance_totals(&conn).unwrap(),
         packed.account_balance_totals()
     );
+    for (account, day) in [("assets", 31), ("assets:checking", 15), ("liabilities", 28), ("expenses:food", 1)] {
+        let as_of = NaiveDate::from_ymd_opt(2026, 7, day).unwrap();
+        assert_eq!(
+            glean_core::reconcile::compute_journal_balance(&conn, account, as_of).unwrap(),
+            packed.account_balance_as_of(account, as_of),
+            "{account} as of {as_of}"
+        );
+    }
+
+    // The three monthly reports, through their plain-query path.
+    let months: Vec<String> = (1..=12).map(|m| format!("2026-{m:02}")).chain(["2026-3".to_string()]).collect();
+    let cfg = glean_core::models::config::SpreadConfig::default();
+    for depth in [1, 2, 3] {
+        assert_eq!(
+            glean_core::analytics::reports::spending_by_category_monthly(&conn, &months, depth, &spread(), &cfg).unwrap(),
+            packed.spending_by_category_monthly(&months, depth).unwrap(),
+            "spending by category at depth {depth}"
+        );
+    }
+    assert_eq!(
+        glean_core::analytics::reports::income_vs_expense_monthly(&conn, &months, &spread(), &cfg).unwrap(),
+        packed.income_vs_expense_monthly(&months).unwrap()
+    );
+    assert_eq!(
+        glean_core::analytics::reports::net_worth_monthly(&conn, &months).unwrap(),
+        packed.net_worth_monthly(&months).unwrap()
+    );
+}
+
+#[test]
+fn packed_ledger_counts_a_bare_balance_sheet_account_and_bounds_net_worth_by_date() {
+    let tx = |n: u128, day: u32, legs: &[(&str, i64)]| Transaction {
+        id: Uuid::from_u128(n),
+        date: NaiveDate::from_ymd_opt(2026, 1, day).unwrap(),
+        payee: "Opening".into(),
+        description: None,
+        reviewed: true,
+        reviewed_by: None,
+        transfer_pair: None,
+        reimburses: None,
+        import_source: None,
+        import_file: None,
+        import_line: None,
+        auto_categorized: false,
+        notes: None,
+        journal_file: "/tmp/bare.journal".into(),
+        journal_line: n as u32,
+        postings: legs
+            .iter()
+            .map(|(a, c)| Posting { account: (*a).into(), amount: Decimal::new(*c, 2), currency: "USD".into(), tags: vec![] })
+            .collect(),
+    };
+    let txns = vec![
+        tx(1, 1, &[("assets", 500_000), ("liabilities", -30_000), ("equity:opening", -470_000)]),
+        tx(2, 20, &[("assets:checking", 10_000), ("assetsX", -10_000)]),
+    ];
+    let conn = Connection::open_in_memory().unwrap();
+    initialize_schema(&conn).unwrap();
+    sync_parsed_to_cache(&conn, &untagged(&txns), &[]).unwrap();
+    let packed = PackedLedger::from_connection(&conn).unwrap();
+    for bound in ["2026-01-01", "2026-01-02", "2026-01-20", "2026-01-21", "9999-99-99"] {
+        assert_eq!(
+            queries::net_worth_balances(&conn, bound).unwrap(),
+            packed.net_worth_balances(bound),
+            "net worth before {bound}"
+        );
+    }
+    assert_eq!(packed.net_worth_balances("2026-01-02"), Decimal::new(470_000, 2));
 }
 
 #[test]
@@ -311,7 +401,7 @@ fn file_backed_cache_leaves_no_wal_or_shm_sidecars() {
     {
         let conn = Connection::open(&db_path).unwrap();
         initialize_schema(&conn).unwrap();
-        sync_parsed_to_cache(&conn, &txns, &accounts).unwrap();
+        sync_parsed_to_cache(&conn, &untagged(&txns), &accounts).unwrap();
     }
     assert!(db_path.exists());
     assert!(!dir.path().join(".glean-cache.db-wal").exists());
@@ -343,7 +433,7 @@ fn packed_ledger_matches_sqlite_case_insensitive_account_prefixes() {
     }];
     let conn = Connection::open_in_memory().unwrap();
     initialize_schema(&conn).unwrap();
-    sync_parsed_to_cache(&conn, &txns, &[]).unwrap();
+    sync_parsed_to_cache(&conn, &untagged(&txns), &[]).unwrap();
     let packed = PackedLedger::from_connection(&conn).unwrap();
 
     assert_eq!(
@@ -351,8 +441,8 @@ fn packed_ledger_matches_sqlite_case_insensitive_account_prefixes() {
         packed.spending_by_category(2026, 5)
     );
     assert_eq!(
-        queries::net_worth_balances(&conn).unwrap(),
-        packed.net_worth_balances()
+        queries::net_worth_balances(&conn, "9999-99-99").unwrap(),
+        packed.net_worth_balances("9999-99-99")
     );
 }
 

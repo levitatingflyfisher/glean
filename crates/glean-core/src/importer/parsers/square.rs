@@ -4,7 +4,7 @@ use crate::{
 };
 use std::path::Path;
 use super::CsvParser;
-use super::csv_common::{find_col, open_csv_reader, parse_csv_amount, parse_csv_date};
+use super::csv_common::{find_col, open_csv_rows, parse_csv_amount, parse_csv_date};
 
 /// Square "Items/Transactions" CSV export.
 ///
@@ -28,9 +28,9 @@ pub struct SquareParser;
 impl CsvParser for SquareParser {
     fn parse(&self, path: &Path) -> Result<Vec<ImportRecord>> {
         let file_str = path.to_string_lossy().to_string();
-        let mut rdr = open_csv_reader(path, /*trim_headers*/ false, /*flexible*/ true)?;
+        let mut rows = open_csv_rows(path, /*trim_headers*/ false, /*flexible*/ true)?;
 
-        let headers = rdr.headers()
+        let headers = rows.headers()
             .map_err(|e| GleanError::CsvError(format!("{}: {}", file_str, e)))?
             .clone();
 
@@ -40,9 +40,10 @@ impl CsvParser for SquareParser {
         let desc_col   = headers.iter().position(|h| h.trim() == "Description");
 
         let mut records = Vec::new();
-        for (idx, result) in rdr.records().enumerate() {
-            let row = result.map_err(|e| GleanError::CsvError(e.to_string()))?;
-            let row_num  = idx + 2;
+        for csv_row in rows {
+            let csv_row = csv_row?;
+            let row = &csv_row.record;
+            let row_num  = csv_row.row_num;
             let date_str = row.get(date_col).unwrap_or("").trim();
             let amt_str  = row.get(amount_col).unwrap_or("").trim();
             let desc     = desc_col
@@ -60,7 +61,7 @@ impl CsvParser for SquareParser {
             // Square: positive Net Total = merchant inflow → negate to ImportRecord convention
             let amount = -csv_amount;
 
-            records.push(ImportRecord { date, payee: desc, amount, raw_row: row_num });
+            records.push(ImportRecord { date, payee: desc, amount, raw_row: row_num, source_line: csv_row.line, notes: None });
         }
         Ok(records)
     }

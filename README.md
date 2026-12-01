@@ -25,6 +25,14 @@ dependency tree.
   goals, a "To Be Budgeted" ledger, Five Numbers (income, expenses, net cash
   flow, savings rate, net worth), and a configurable percentage-of-income giving
   tracker.
+- **Mistakes are cheap to fix.** One universal undo/redo (`glean undo`, Ctrl+Z,
+  the TUI's `u`), `void`/`unvoid` for redundant copies with duplicate
+  detection, `recategorize`, `refile`, `approve`, per-transaction `note`s and
+  `key:value` `tag`s, plus `reconcile` against a statement and `balance` as of a
+  date. One shared filter works across the CLI, TUI and desktop.
+- **Insights.** A single desktop screen (cash flow, Sankey, treemap, net worth,
+  spread-out basis, envelopes and three buckets) replaces the old Analytics and
+  Reports screens. `glean init` sets up a new journal folder.
 
 ## Quickstart
 
@@ -91,7 +99,7 @@ tools/
 
 ## Status & caveats
 
-v0.1.x. The import-and-own-your-data core is real and tested; multi-currency is a
+v0.2.x. The import-and-own-your-data core is real and tested; multi-currency is a
 stub (USD only), recurring transactions can be managed only in the desktop app
 (the CLI and terminal UI have no command or screen for them), and PDF import
 needs `pdftotext` on your `PATH`. Read [docs/limitations.md](docs/limitations.md)

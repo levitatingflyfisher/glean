@@ -1,0 +1,9 @@
+JPMorgan Chase Bank, N.A.
+
+                                        January 01, 2026 through January 31, 2026
+
+TRANSACTION DETAIL
+
+DATE       DESCRIPTION                                       AMOUNT        BALANCE
+01/03      AMAZON.COM                                        $-47.83     $4,452.17
+01/05      WALMART SUPERCENTER #1234                         $-62.41     $4,389.76

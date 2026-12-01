@@ -11,7 +11,7 @@
 //! non-zero fractional digits or `i64` overflow falls back transparently to
 //! `Decimal`.
 
-use crate::analytics::parse_month_key;
+use crate::analytics::{negate, parse_month_key};
 use crate::analytics::reports::{CategoryMonthSpend, IncomeExpenseMonth, NetWorthMonth};
 use crate::error::{GleanError, Result};
 use chrono::{Datelike, NaiveDate};
@@ -274,6 +274,17 @@ fn format_ym(ym: u32) -> String {
     format!("{:04}-{:02}", ym / 100, ym % 100)
 }
 
+/// A `"YYYY-MM-DD"` query bound as a packed `yyyymmdd`; `open` for an empty
+/// (unbounded) one. String bounds such as `"9999-99-99"` pack to a value
+/// above every real date, exactly as they sort above every date in SQL.
+#[inline]
+fn bound_packed(s: &str, open: u32) -> u32 {
+    if s.is_empty() {
+        return open;
+    }
+    parse_ymd_packed(s).map(|(_, ymd)| ymd).unwrap_or(open)
+}
+
 const KIND_EXPENSE: u8 = 1 << 0;
 const KIND_ASSET: u8 = 1 << 1;
 const KIND_LIABILITY: u8 = 1 << 2;
@@ -295,7 +306,6 @@ pub struct PackedLedger {
     overflow_rows: HashMap<usize, Decimal>,
 
     // Interned account table.
-    acct_index: HashMap<String, u32>,
     acct_names: Vec<String>,
     acct_is_budgeted: Vec<bool>,
     acct_is_trackable: Vec<bool>,
@@ -383,9 +393,11 @@ impl PackedLedger {
                     kind |= KIND_EXPENSE;
                 } else if account_s == "expenses" {
                     kind |= KIND_EXPENSE_EXACT;
-                } else if Self::prefix_matches_sqlite_like(account_s, "assets:") {
+                } else if account_s == "assets" || Self::prefix_matches_sqlite_like(account_s, "assets:") {
+                    // The bare account counts, as in `queries::net_worth_balances`:
+                    // an opening balance is often booked to plain `assets`.
                     kind |= KIND_ASSET;
-                } else if Self::prefix_matches_sqlite_like(account_s, "liabilities:") {
+                } else if account_s == "liabilities" || Self::prefix_matches_sqlite_like(account_s, "liabilities:") {
                     kind |= KIND_LIABILITY;
                 } else if Self::prefix_matches_sqlite_like(account_s, "income:") {
                     kind |= KIND_INCOME;
@@ -422,7 +434,6 @@ impl PackedLedger {
             amount_micros,
             scale,
             overflow_rows,
-            acct_index,
             acct_names,
             acct_is_budgeted,
             acct_is_trackable,
@@ -509,21 +520,13 @@ impl PackedLedger {
         month: u32,
         exclude_non_budgeted: bool,
     ) -> Decimal {
-        let target_ym = (year as u32) * 100 + month;
-        let prefixes = [account_prefix.to_owned()];
-        let mask = self.build_prefix_mask(&prefixes, exclude_non_budgeted);
-        let mut acc = MicroAcc::new();
-        for i in 0..self.ym.len() {
-            if self.ym[i] == target_ym && mask[self.acct_id[i] as usize] {
-                let sc = self.scale[i];
-                if sc != 255 {
-                    acc.add_micros(self.amount_micros[i], sc);
-                } else if let Some(&dec) = self.overflow_rows.get(&i) {
-                    acc.add_decimal_fallback(dec);
-                }
-            }
-        }
-        acc.to_decimal()
+        let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+        self.sum_postings_between(
+            account_prefix,
+            &format!("{year}-{month:02}-01"),
+            &format!("{ny}-{nm:02}-01"),
+            exclude_non_budgeted,
+        )
     }
 
     /// Packed integer twin of `queries::sum_postings_for_year`.
@@ -533,39 +536,52 @@ impl PackedLedger {
         year: i32,
         exclude_non_budgeted: bool,
     ) -> Decimal {
-        let lo = (year as u32) * 100 + 1;
-        let hi = (year as u32) * 100 + 12;
+        self.sum_postings_between(
+            account_prefix,
+            &format!("{year}-01-01"),
+            &format!("{}-01-01", year + 1),
+            exclude_non_budgeted,
+        )
+    }
+
+    /// Packed integer twin of `queries::sum_postings_between` with the
+    /// default (everything) scope: postings to accounts matching
+    /// `account_prefix` on transactions dated in `[date_from,
+    /// date_to_exclusive)`. An empty bound is open on that side, as there.
+    pub fn sum_postings_between(
+        &self,
+        account_prefix: &str,
+        date_from: &str,
+        date_to_exclusive: &str,
+        exclude_non_budgeted: bool,
+    ) -> Decimal {
+        let lo = bound_packed(date_from, 0);
+        let hi = bound_packed(date_to_exclusive, u32::MAX);
         let prefixes = [account_prefix.to_owned()];
         let mask = self.build_prefix_mask(&prefixes, exclude_non_budgeted);
         let mut acc = MicroAcc::new();
         for i in 0..self.ym.len() {
-            let ym = self.ym[i];
-            if ym >= lo && ym <= hi && mask[self.acct_id[i] as usize] {
-                let sc = self.scale[i];
-                if sc != 255 {
-                    acc.add_micros(self.amount_micros[i], sc);
-                } else if let Some(&dec) = self.overflow_rows.get(&i) {
-                    acc.add_decimal_fallback(dec);
-                }
+            let d = self.ymd[i];
+            if d >= lo && d < hi && mask[self.acct_id[i] as usize] {
+                self.add_row(&mut acc, i);
             }
         }
         acc.to_decimal()
     }
 
-    /// Packed integer twin of `queries::net_worth_balances`.
-    pub fn net_worth_balances(&self) -> Decimal {
+    /// Packed integer twin of `queries::net_worth_balances`: every trackable
+    /// posting in the `assets` and `liabilities` trees (the bare account
+    /// included) on a transaction dated strictly before `date_to_exclusive`.
+    pub fn net_worth_balances(&self, date_to_exclusive: &str) -> Decimal {
+        let hi = bound_packed(date_to_exclusive, u32::MAX);
         let mut acc = MicroAcc::new();
         for i in 0..self.ym.len() {
             let aid = self.acct_id[i] as usize;
             if (self.acct_kind[aid] & (KIND_ASSET | KIND_LIABILITY)) != 0
                 && self.acct_is_trackable[aid]
+                && self.ymd[i] < hi
             {
-                let sc = self.scale[i];
-                if sc != 255 {
-                    acc.add_micros(self.amount_micros[i], sc);
-                } else if let Some(&dec) = self.overflow_rows.get(&i) {
-                    acc.add_decimal_fallback(dec);
-                }
+                self.add_row(&mut acc, i);
             }
         }
         acc.to_decimal()
@@ -573,22 +589,27 @@ impl PackedLedger {
 
     /// Packed integer twin of `queries::spending_by_category`.
     pub fn spending_by_category(&self, year: i32, month: u32) -> Vec<(String, Decimal)> {
-        let target_ym = (year as u32) * 100 + month;
-        self.spending_by_ym_range(target_ym, target_ym)
+        let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+        self.spending_between(&format!("{year}-{month:02}-01"), &format!("{ny}-{nm:02}-01"))
     }
 
     /// Packed integer twin of `queries::spending_by_year`.
     pub fn spending_by_year(&self, year: i32) -> Vec<(String, Decimal)> {
-        let lo = (year as u32) * 100 + 1;
-        let hi = (year as u32) * 100 + 12;
-        self.spending_by_ym_range(lo, hi)
+        self.spending_between(&format!("{year}-01-01"), &format!("{}-01-01", year + 1))
     }
 
-    fn spending_by_ym_range(&self, lo_ym: u32, hi_ym: u32) -> Vec<(String, Decimal)> {
+    /// Packed integer twin of `queries::spending_between` with the default
+    /// (everything) scope: budgeted `expenses:*` postings dated in
+    /// `[date_from, date_to_exclusive)`, netted per two-segment category (a
+    /// refund counts against its category), categories that net to zero or
+    /// below dropped, sorted by total descending, then by name.
+    pub fn spending_between(&self, date_from: &str, date_to_exclusive: &str) -> Vec<(String, Decimal)> {
+        let lo = bound_packed(date_from, 0);
+        let hi = bound_packed(date_to_exclusive, u32::MAX);
         let mut accs = vec![MicroAcc::new(); self.cat2_names.len()];
         for i in 0..self.ym.len() {
-            let ym = self.ym[i];
-            if ym < lo_ym || ym > hi_ym {
+            let d = self.ymd[i];
+            if d < lo || d >= hi {
                 continue;
             }
             let aid = self.acct_id[i] as usize;
@@ -596,26 +617,33 @@ impl PackedLedger {
                 continue;
             }
             let cid = self.cat2_id[i] as usize;
-            let sc = self.scale[i];
-            if sc != 255 {
-                let v = self.amount_micros[i];
-                if v > 0 {
-                    accs[cid].add_micros(v, sc);
-                }
-            } else if let Some(&dec) = self.overflow_rows.get(&i) {
-                if dec > Decimal::ZERO {
-                    accs[cid].add_decimal_fallback(dec);
-                }
-            }
+            self.add_row(&mut accs[cid], i);
         }
         let mut out: Vec<(String, Decimal)> = accs
             .into_iter()
             .enumerate()
             .filter(|(_, a)| !a.is_empty())
             .map(|(cid, a)| (self.cat2_names[cid].clone(), a.to_decimal()))
+            .filter(|(_, total)| *total > Decimal::ZERO)
             .collect();
-        out.sort_by(|a, b| b.1.cmp(&a.1));
+        // Descending by total, then ascending by name, as in
+        // `queries::spending_between`: the tie-break keeps the order stable.
+        out.sort_by(|(a_name, a_total), (b_name, b_total)| {
+            b_total.cmp(a_total).then_with(|| a_name.cmp(b_name))
+        });
         out
+    }
+
+    /// Add posting row `i` to `acc`, through the exact `Decimal` fallback when
+    /// the row did not fit `i64` micros.
+    #[inline]
+    fn add_row(&self, acc: &mut MicroAcc, i: usize) {
+        let sc = self.scale[i];
+        if sc != 255 {
+            acc.add_micros(self.amount_micros[i], sc);
+        } else if let Some(&dec) = self.overflow_rows.get(&i) {
+            acc.add_decimal_fallback(dec);
+        }
     }
 
     /// Packed integer twin of `queries::account_balance_totals`.
@@ -640,22 +668,22 @@ impl PackedLedger {
         out
     }
 
-    /// Packed integer twin of `reconcile::compute_journal_balance`.
-    /// Exact match on `account` and `date <= as_of`.
+    /// Packed integer twin of `reconcile::compute_journal_balance`: the
+    /// account itself (exact name) and every account under it (`LIKE
+    /// 'account:%'`, ASCII case-insensitive as in SQLite), dated on or before
+    /// `as_of`.
     pub fn account_balance_as_of(&self, account: &str, as_of: NaiveDate) -> Decimal {
-        let Some(&target_aid) = self.acct_index.get(account) else {
-            return Decimal::ZERO;
-        };
+        let sub = format!("{account}:");
+        let mask: Vec<bool> = self
+            .acct_names
+            .iter()
+            .map(|n| n == account || Self::prefix_matches_sqlite_like(n, &sub))
+            .collect();
         let hi = naive_date_packed(as_of);
         let mut acc = MicroAcc::new();
         for i in 0..self.ym.len() {
-            if self.acct_id[i] == target_aid && self.ymd[i] <= hi {
-                let sc = self.scale[i];
-                if sc != 255 {
-                    acc.add_micros(self.amount_micros[i], sc);
-                } else if let Some(&dec) = self.overflow_rows.get(&i) {
-                    acc.add_decimal_fallback(dec);
-                }
+            if mask[self.acct_id[i] as usize] && self.ymd[i] <= hi {
+                self.add_row(&mut acc, i);
             }
         }
         acc.to_decimal()
@@ -693,7 +721,12 @@ impl PackedLedger {
         let mut cat_index: HashMap<&str, u32> = HashMap::new();
         let mut acct_cat: Vec<u32> = vec![u32::MAX; self.acct_names.len()];
         for (aid, name) in self.acct_names.iter().enumerate() {
-            if (self.acct_kind[aid] & (KIND_EXPENSE | KIND_EXPENSE_EXACT)) == 0 {
+            // Budgeted accounts only, as in the report (`is_budgeted` is per
+            // exact account name, so an unflagged child of a flagged parent
+            // still counts).
+            if (self.acct_kind[aid] & (KIND_EXPENSE | KIND_EXPENSE_EXACT)) == 0
+                || !self.acct_is_budgeted[aid]
+            {
                 continue;
             }
             let cat = account_prefix_depth(name, depth);
@@ -787,19 +820,24 @@ impl PackedLedger {
         }
 
         let mut out = Vec::with_capacity(months.len());
-        for (m_str, &ym) in months.iter().zip(parsed_ym.iter()) {
-            let income = -inc_buckets
-                .get(&ym)
-                .map(|a| a.to_decimal())
-                .unwrap_or(Decimal::ZERO);
+        for &ym in &parsed_ym {
+            // Never `-0` for a month with no income.
+            let income = negate(
+                inc_buckets
+                    .get(&ym)
+                    .map(|a| a.to_decimal())
+                    .unwrap_or(Decimal::ZERO),
+            );
             let expense = exp_buckets
                 .get(&ym)
                 .map(|a| a.to_decimal())
                 .unwrap_or(Decimal::ZERO);
             out.push(IncomeExpenseMonth {
-                month: m_str.clone(),
+                // The normalised key, as the report emits it.
+                month: format_ym(ym),
                 income,
                 expense,
+                big_purchases: Decimal::ZERO,
                 net: income - expense,
             });
         }
@@ -836,12 +874,13 @@ impl PackedLedger {
             if (kind & (KIND_ASSET | KIND_LIABILITY)) == 0 {
                 continue;
             }
-            // Match `reports::net_worth_monthly`: case-sensitive starts_with on assets:/liabilities:
+            // Match `reports::net_worth_monthly`: a case-sensitive tree test
+            // on `assets` / `liabilities`, the bare account included.
             let name = &self.acct_names[aid];
             let entry = deltas.entry(ym).or_default();
-            let target = if name.starts_with("assets:") {
+            let target = if name == "assets" || name.starts_with("assets:") {
                 &mut entry.0
-            } else if name.starts_with("liabilities:") {
+            } else if name == "liabilities" || name.starts_with("liabilities:") {
                 &mut entry.1
             } else {
                 continue;
@@ -855,7 +894,7 @@ impl PackedLedger {
         }
 
         let mut out = Vec::with_capacity(months.len());
-        for (m_str, &m_ym) in months.iter().zip(parsed_ym.iter()) {
+        for &m_ym in &parsed_ym {
             let mut assets = Decimal::ZERO;
             let mut liabilities_signed = Decimal::ZERO;
             for (&bucket_ym, (a, l)) in &deltas {
@@ -864,9 +903,9 @@ impl PackedLedger {
                     liabilities_signed += l.to_decimal();
                 }
             }
-            let liabilities = -liabilities_signed;
+            let liabilities = negate(liabilities_signed);
             out.push(NetWorthMonth {
-                month: m_str.clone(),
+                month: format_ym(m_ym),
                 assets,
                 liabilities,
                 net_worth: assets - liabilities,

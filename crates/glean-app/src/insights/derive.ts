@@ -1,4 +1,4 @@
-import type { IncomeExpenseMonth, Period } from '../types';
+import type { IncomeExpenseMonth, NetWorthMonth, Period } from '../types';
 import { asNum, monthKey } from '../helpers';
 
 /** `count` chronological "YYYY-MM" keys ending at the anchor month.
@@ -33,6 +33,25 @@ export function monthsEndingAt(
   return out.reverse();
 }
 
+/** A genuine trailing window of `count` months ending at the period's own
+ *  month — for a year, its December — clamped to `today` so it never reaches
+ *  into the future. Unlike `monthsEndingAt`, a year scope does NOT stop at
+ *  January: this is the Dashboard's sparkline/cash-flow window, which is
+ *  always `count` months long so stepping the period moves it, not shrinks it. */
+export function trailingMonths(
+  period: Pick<Period, 'year' | 'month' | 'scope'>,
+  count: number,
+  today: { year: number; month: number },
+): string[] {
+  let year = period.year;
+  let month = period.scope === 'year' ? 12 : period.month;
+  if (year > today.year || (year === today.year && month > today.month)) {
+    year = today.year;
+    month = today.month;
+  }
+  return monthsEndingAt({ year, month, scope: 'month' }, count);
+}
+
 /** Drop trailing months where both income and expense are zero (the partial /
  *  future months at the tail of a sparse dataset). Interior zeros are kept —
  *  a legitimately quiet month in the middle of the record is still data. */
@@ -42,6 +61,27 @@ export function trimTrailingEmpty(rows: IncomeExpenseMonth[]): IncomeExpenseMont
     end -= 1;
   }
   return rows.slice(0, end);
+}
+
+/** Drop leading months before the record begins: no income, no expense and
+ *  no balance at all (S-11 — a 12-month window over a ledger that starts in
+ *  January drew Nov–Dec as $0 months, a fall from $0 that never happened, and
+ *  the projection fitted through them). A month with a balance but no flow —
+ *  an opening balance — is the record's start and is kept, as are interior
+ *  zeros. */
+export function trimLeadingEmpty(
+  rows: IncomeExpenseMonth[],
+  netWorth: NetWorthMonth[] = [],
+): IncomeExpenseMonth[] {
+  const nw = new Map(netWorth.map(r => [r.month, r]));
+  const empty = (r: IncomeExpenseMonth) => {
+    const b = nw.get(r.month);
+    return asNum(r.income) === 0 && asNum(r.expense) === 0
+      && (!b || (asNum(b.assets) === 0 && asNum(b.liabilities) === 0 && asNum(b.net_worth) === 0));
+  };
+  let start = 0;
+  while (start < rows.length && empty(rows[start])) start += 1;
+  return rows.slice(start);
 }
 
 /** A point on the savings-rate trend. `rate === null` marks an income-less
@@ -230,4 +270,84 @@ export function forecastLinear(values: number[], periods: number): Forecast | nu
   for (let k = 1; k <= periods; k++) projected.push(intercept + slope * (n - 1 + k));
 
   return { projected, slope, intercept, r2 };
+}
+
+/** A category's usual month, and whether the anchor month sits outside it. */
+export interface Usual {
+  /** Median of the prior complete months. */
+  usual: number;
+  /** The lowest and highest of those months. */
+  low: number;
+  high: number;
+  /** The anchor month's own amount. */
+  current: number;
+  /** How many prior months it was taken over. */
+  months: number;
+  /** Outside every prior month: 'above' or 'below'; null inside the range. */
+  flag: 'above' | 'below' | null;
+}
+
+/** Prior complete months a usual needs before it means anything. */
+export const USUAL_MIN_MONTHS = 3;
+
+/**
+ * "Was this month's Grocermart an outlier?" — `amountOf`'s usual monthly amount:
+ * the median of the `prior` (6) months before `anchor`, leaving out the month
+ * still in progress and any month before the record begins. A month with no
+ * spending is $0, not missing (the backing query omits empty cells). Fewer
+ * than three such months → null: no usual is better than a made-up one.
+ *
+ * The anchor is flagged when it is outside the prior months' whole range. A
+ * month still in progress can already be above usual, but being below a full
+ * month's range part-way through says nothing, so it is never called below.
+ */
+export function usualMonthly(
+  amountOf: (month: string) => number,
+  anchor: string,
+  opts: { partialMonth?: string | null; recordStart?: string | null; prior?: number } = {},
+): Usual | null {
+  const n = opts.prior ?? 6;
+  const before = monthsEndingAt(
+    { year: Number(anchor.slice(0, 4)), month: Number(anchor.slice(5, 7)), scope: 'month' }, n + 1,
+  ).slice(0, -1);
+  const months = before.filter(m => m !== opts.partialMonth && !(opts.recordStart && m < opts.recordStart));
+  if (months.length < USUAL_MIN_MONTHS) return null;
+  const vals = months.map(amountOf).sort((a, b) => a - b);
+  const mid = vals.length >> 1;
+  const usual = vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
+  const low = vals[0];
+  const high = vals[vals.length - 1];
+  const current = amountOf(anchor);
+  const partial = anchor === opts.partialMonth;
+  const flag = current > high ? 'above' : current < low && !partial ? 'below' : null;
+  return { usual, low, high, current, months: months.length, flag };
+}
+
+/** A monthly average and median over a window's complete months. */
+export interface MonthlyStats {
+  avg: number;
+  median: number;
+  /** How many complete months they were taken over. */
+  months: number;
+}
+
+/** The complete months of a window: every one but the month in progress. */
+export function completeMonths(months: string[], partialMonth: string | null): string[] {
+  return months.filter(m => m !== partialMonth);
+}
+
+/**
+ * "What does Food cost us a month?" — the mean and the median of
+ * `amountOf` over `months` (the window's complete months). A month with
+ * nothing is $0, not missing: the backing queries omit empty cells, and
+ * leaving them out would make a once-a-quarter bill look monthly. Null when
+ * there is no complete month to take them over.
+ */
+export function monthlyStats(amountOf: (month: string) => number, months: string[]): MonthlyStats | null {
+  if (months.length === 0) return null;
+  const vals = months.map(m => amountOf(m)).map(v => (Number.isFinite(v) ? v : 0)).sort((a, b) => a - b);
+  const mid = vals.length >> 1;
+  const median = vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
+  const avg = vals.reduce((s, v) => s + v, 0) / vals.length;
+  return { avg, median, months: vals.length };
 }

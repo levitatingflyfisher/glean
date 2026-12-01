@@ -1,0 +1,19 @@
+2025-12-20 * Payroll
+    ; glean-id: 00000000-0000-4000-a000-000000000101
+    assets:checking                              $3000.00
+    income:salary                               -$3000.00
+
+2025-12-22 * Airline
+    ; glean-id: 00000000-0000-4000-a000-000000000102
+    expenses:travel:air                           $600.00  ; trip:alps
+    liabilities:credit:amex                      -$600.00  ; trip:alps
+
+2025-12-23 * Hotel
+    ; glean-id: 00000000-0000-4000-a000-000000000103
+    expenses:travel:lodging                       $400.00  ; trip:alps, kid:emma
+    liabilities:credit:amex                      -$400.00  ; trip:alps, kid:emma
+
+2025-12-28 * Hotel refund
+    ; glean-id: 00000000-0000-4000-a000-000000000104
+    liabilities:credit:amex                        $50.00  ; trip:alps
+    expenses:travel:lodging                       -$50.00  ; trip:alps

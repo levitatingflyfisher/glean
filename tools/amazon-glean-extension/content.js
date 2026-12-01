@@ -204,11 +204,11 @@
         :host, * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
         button { cursor: pointer; font: inherit; border: none; }
         #fab {
-          background: #A85040; color: #FBF8F4;
+          background: #9E4D2C; color: #FBF8F4;
           padding: 12px 18px; border-radius: 999px; font-weight: 700; font-size: 14px;
           box-shadow: 0 4px 16px rgba(0,0,0,0.3);
         }
-        #fab:hover { background: #8B3E2F; }
+        #fab:hover { background: #893F21; }
         #panel {
           display: none;
           position: absolute; right: 0; bottom: 52px;
@@ -226,7 +226,7 @@
         }
         h1 {
           font-family: 'Lora', Georgia, serif; font-size: 18px; font-weight: 700;
-          color: #A85040; margin: 0;
+          color: #9E4D2C; margin: 0;
         }
         .version { font-size: 10px; color: #6E5F4C; letter-spacing: .5px; }
         .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 6px 0; }
@@ -236,30 +236,30 @@
           border: 1px solid #C7B9A0; border-radius: 8px;
           padding: 5px 8px; font: inherit; min-width: 160px;
         }
-        select:focus, input:focus { outline: none; border-color: #A85040; }
+        select:focus, input:focus { outline: none; border-color: #9E4D2C; }
         fieldset { border: 1px solid #C7B9A0; border-radius: 8px; padding: 8px 10px 10px; margin: 8px 0; }
         legend { font-size: 11px; color: #6E5F4C; text-transform: uppercase; letter-spacing: .5px; padding: 0 4px; }
         legend small { color: #6E5F4C; text-transform: none; letter-spacing: 0; font-size: 10px; }
         .check { display: flex; align-items: flex-start; gap: 6px; margin: 4px 0; font-size: 12px; cursor: pointer; }
-        .check input { margin-top: 2px; accent-color: #A85040; }
+        .check input { margin-top: 2px; accent-color: #9E4D2C; }
         .check span { flex: 1; }
         .check code { background: #F5EFE6; padding: 1px 4px; border-radius: 3px; font-family: monospace; font-size: 11px; }
         .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
-        .primary { background: #A85040; color: #FBF8F4; padding: 8px 16px; border-radius: 8px; font-weight: 600; font-size: 12px; }
-        .primary:hover { background: #8B3E2F; }
+        .primary { background: #9E4D2C; color: #FBF8F4; padding: 8px 16px; border-radius: 8px; font-weight: 600; font-size: 12px; }
+        .primary:hover { background: #893F21; }
         .primary:disabled { opacity: .5; cursor: not-allowed; }
         .secondary { background: white; border: 1px solid #C7B9A0; color: #6E5F4C; padding: 8px 16px; border-radius: 8px; font-size: 12px; }
-        .secondary:hover { color: #2C1810; border-color: #A85040; }
-        #progress { background: white; border: 1px solid #C7B9A0; border-left: 3px solid #A85040; border-radius: 8px; padding: 10px; margin-top: 10px; }
+        .secondary:hover { color: #2C1810; border-color: #9E4D2C; }
+        #progress { background: white; border: 1px solid #C7B9A0; border-left: 3px solid #9E4D2C; border-radius: 8px; padding: 10px; margin-top: 10px; }
         .stage { font-weight: 600; margin-bottom: 6px; font-size: 12px; }
         .bar { background: #F5EFE6; border-radius: 3px; height: 6px; overflow: hidden; margin-bottom: 6px; }
-        #bar-fill { height: 100%; background: #A85040; width: 0%; transition: width .25s; }
+        #bar-fill { height: 100%; background: #9E4D2C; width: 0%; transition: width .25s; }
         .detail { color: #6E5F4C; font-size: 11px; }
         .success { background: #E8F1EC; border: 1px solid #5E9478; border-left: 3px solid #5E9478; color: #2D5743; border-radius: 8px; padding: 10px; font-size: 12px; margin-top: 10px; }
-        .failure { background: #FBE9E7; border: 1px solid #B0382A; border-left: 3px solid #B0382A; color: #6E1F18; border-radius: 8px; padding: 10px; font-size: 12px; margin-top: 10px; }
+        .failure { background: #FBE9E7; border: 1px solid #9B1D29; border-left: 3px solid #9B1D29; color: #6E1F18; border-radius: 8px; padding: 10px; font-size: 12px; margin-top: 10px; }
         footer { display: flex; justify-content: space-between; font-size: 11px; padding-top: 8px; margin-top: 12px; border-top: 1px solid #C7B9A0; }
         footer a { color: #6E5F4C; text-decoration: none; cursor: pointer; }
-        footer a:hover { color: #A85040; text-decoration: underline; }
+        footer a:hover { color: #9E4D2C; text-decoration: underline; }
       </style>
 
       <button id="fab" title="Amazon → Glean CSV">↓ Amazon → Glean</button>

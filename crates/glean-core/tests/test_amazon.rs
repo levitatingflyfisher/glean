@@ -110,7 +110,7 @@ fn order(id: &str, ship: &str, items: Vec<(&str, &str, u32, &str)>, total: &str)
         items: items.into_iter().map(|(title, cat, qty, amt)| AmazonOrderItem {
             title:      title.to_string(),
             category:   cat.to_string(),
-            quantity:   qty,
+            quantity:   Some(qty),
             item_total: amt.to_string(),
         }).collect(),
         shipment_total: total.to_string(),
@@ -344,4 +344,132 @@ fn find_matches_default_window_unchanged() {
     ];
     assert!(find_matches(&orders, "2026-02-20", dec!(60.00)).is_empty());
     assert_eq!(find_matches(&orders, "2026-01-11", dec!(60.00)).len(), 1);
+}
+
+// ─── Report `B:B-18` — a quantity that will not parse is absent, not 1 ────────
+//
+// `parse::<u32>().unwrap_or(1)` turned a blank cell, `1.0`, `-1` or `2 pcs`
+// into a confident `1`. The sidecar is reference data a user reads while
+// reviewing an opaque `AMZN Mktp US*XY2AB` charge; a fabricated quantity of 1
+// beside a $10.00 item total is indistinguishable from a real one. It is now
+// `Option<u32>`, serialized as `null`.
+
+const QUANTITY_CSV: &str = "\
+Order Date,Order ID,Title,Category,Quantity,Item Total,Order Status,Shipment Date
+2026-04-02,111-0000006-0000001,Qty junk,Home,2 pcs,10.00,Shipped,2026-04-03
+2026-04-02,111-0000006-0000002,Qty blank,Home,,10.00,Shipped,2026-04-03
+2026-04-02,111-0000006-0000003,Qty decimal,Home,1.0,10.00,Shipped,2026-04-03
+2026-04-02,111-0000006-0000004,Qty negative,Home,-1,10.00,Shipped,2026-04-03
+2026-04-02,111-0000006-0000005,Qty real,Home,3,10.00,Shipped,2026-04-03
+";
+
+#[test]
+fn b_18_unparseable_quantity_is_absent_not_a_fabricated_one() {
+    let orders = parse_amazon_csv(QUANTITY_CSV).unwrap();
+    let item_of = |id: &str| {
+        orders.iter()
+            .find(|o| o.order_id == id)
+            .unwrap_or_else(|| panic!("order {id} missing"))
+            .items[0]
+            .clone()
+    };
+
+    for (id, label) in [
+        ("111-0000006-0000001", "2 pcs"),
+        ("111-0000006-0000002", "(blank)"),
+        ("111-0000006-0000003", "1.0"),
+        ("111-0000006-0000004", "-1"),
+    ] {
+        assert_eq!(
+            item_of(id).quantity, None,
+            "Quantity {label:?} does not parse as a count and must not become 1",
+        );
+    }
+
+    assert_eq!(item_of("111-0000006-0000005").quantity, Some(3),
+        "a real quantity is still read");
+}
+
+#[test]
+fn b_18_absent_quantity_serializes_as_null() {
+    let orders = parse_amazon_csv(QUANTITY_CSV).unwrap();
+    let junk = orders.iter()
+        .find(|o| o.order_id == "111-0000006-0000001")
+        .expect("junk-quantity order missing");
+    let json = serde_json::to_string(junk).unwrap();
+    assert!(json.contains(r#""quantity":null"#),
+        "the sidecar must render an unknown quantity as null, got: {json}");
+}
+
+// ─── Report `B:B-13` — two pending shipments of one order both survive ────────
+//
+// `parse_amazon_csv` groups rows by `(order_id, shipment_date OR order_date)`,
+// so two shipments of one order are two groups. `append_amazon_orders` deduped
+// by `(order_id, shipment_date)` — and while both shipments are pending that
+// second component is `None` for both, so the second group was dropped, and
+// dropped *permanently*: re-running the import could never add it, the key was
+// already in the file. The dedup key is now the grouping key.
+
+/// A still-pending shipment: `shipment_date` is `None`, `order_date` is what
+/// distinguishes it.
+fn pending_order(id: &str, order_date: &str, title: &str, total: &str) -> AmazonOrder {
+    AmazonOrder {
+        order_id:      id.to_string(),
+        order_date:    order_date.to_string(),
+        shipment_date: None,
+        items: vec![AmazonOrderItem {
+            title:      title.to_string(),
+            category:   "Home".to_string(),
+            quantity:   Some(1),
+            item_total: total.to_string(),
+        }],
+        shipment_total: total.to_string(),
+        status:         "Shipped".to_string(),
+    }
+}
+
+#[test]
+fn b_13_two_pending_shipments_of_one_order_both_reach_the_sidecar() {
+    let tmp = make_tempdir();
+    let dir = tmp.path();
+
+    let a = pending_order("111-0000007-0000007", "2026-04-05", "Pending A", "11.00"); // made-up amount
+    let b = pending_order("111-0000007-0000007", "2026-04-09", "Pending B", "22.00"); // made-up amount
+
+    let n = append_amazon_orders(dir, &[a, b]).unwrap();
+    assert_eq!(n, 2, "both pending shipments of the order are new");
+
+    let stored = read_amazon_orders(dir).unwrap();
+    assert_eq!(stored.len(), 2);
+    let titles: Vec<&str> = stored.iter().map(|o| o.items[0].title.as_str()).collect();
+    assert!(titles.contains(&"Pending A") && titles.contains(&"Pending B"),
+        "the second shipment must not be dropped, got {titles:?}");
+}
+
+#[test]
+fn b_13_a_pending_shipment_is_still_deduped_against_itself() {
+    let tmp = make_tempdir();
+    let dir = tmp.path();
+
+    let a = pending_order("111-0000007-0000007", "2026-04-05", "Pending A", "11.00"); // made-up amount
+    assert_eq!(append_amazon_orders(dir, std::slice::from_ref(&a)).unwrap(), 1);
+    assert_eq!(append_amazon_orders(dir, &[a]).unwrap(), 0,
+        "re-importing the same pending shipment must still be a no-op");
+    assert_eq!(read_amazon_orders(dir).unwrap().len(), 1);
+}
+
+#[test]
+fn b_13_end_to_end_two_pending_shipments_parse_and_append() {
+    // The report's repro, as a file.
+    let csv = "\
+Order Date,Order ID,Title,Category,Quantity,Item Total,Order Status,Shipment Date
+2026-04-05,111-0000007-0000007,Pending A,Home,1,10.00,Shipped,
+2026-04-09,111-0000007-0000007,Pending B,Home,1,20.00,Shipped,
+";
+    let orders = parse_amazon_csv(csv).unwrap();
+    assert_eq!(orders.len(), 2, "the parser already sees two shipments");
+
+    let tmp = make_tempdir();
+    assert_eq!(append_amazon_orders(tmp.path(), &orders).unwrap(), 2,
+        "and the sidecar must keep both");
 }

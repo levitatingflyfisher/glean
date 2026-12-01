@@ -101,3 +101,46 @@ describe('AxisLabels', () => {
     expect(getByText('Feb')).toBeTruthy();
   });
 });
+
+import { compactUsd, wholeUsd, monthLabel, monthTitle, ZeroLine, MINUS } from '../chrome';
+
+describe('compactUsd (axis + direct labels)', () => {
+  it('compacts thousands and millions, whole dollars below $1k', () => {
+    expect(compactUsd(12000)).toBe('$12k');
+    expect(compactUsd(1200)).toBe('$1.2k');
+    expect(compactUsd(1000)).toBe('$1k');
+    expect(compactUsd(840.4)).toBe('$840');  // made-up amount
+    expect(compactUsd(0)).toBe('$0');
+    expect(compactUsd(1_500_000)).toBe('$1.5M');
+  });
+  it('uses a true minus sign, and never "−$0"', () => {
+    expect(compactUsd(-720)).toBe(`${MINUS}$720`);
+    expect(compactUsd(-15000)).toBe(`${MINUS}$15k`);
+    expect(compactUsd(-0.2)).toBe('$0');
+    expect(compactUsd(Number.NaN)).toBe('$0');
+  });
+});
+
+describe('wholeUsd (figures + tooltips)', () => {
+  it('groups thousands and uses a true minus', () => {
+    expect(wholeUsd(206800)).toBe('$206,800');
+    expect(wholeUsd(-720.4)).toBe(`${MINUS}$720`);  // made-up amount
+    expect(wholeUsd(-0.3)).toBe('$0');
+  });
+});
+
+describe('monthLabel', () => {
+  it('names the month; the year only under January and the first month', () => {
+    expect(monthLabel('2025-11', 0)).toEqual({ month: 'Nov', year: '2025' });
+    expect(monthLabel('2025-12', 1)).toEqual({ month: 'Dec', year: null });
+    expect(monthLabel('2026-01', 2)).toEqual({ month: 'Jan', year: '2026' });
+    expect(monthTitle('2026-07')).toBe('Jul 2026');
+  });
+});
+
+describe('ZeroLine', () => {
+  it('draws one line.chart-zero', () => {
+    const { container } = render(<svg><ZeroLine y={10} x0={0} x1={100} /></svg>);
+    expect(container.querySelectorAll('line.chart-zero').length).toBe(1);
+  });
+});

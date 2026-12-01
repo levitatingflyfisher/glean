@@ -46,7 +46,19 @@ impl PdfParser for AmexPdfParser {
                 ))?;
 
             // No sign flip: Amex positive = outflow (same as ImportRecord)
-            records.push(ImportRecord { date, payee, amount, raw_row: row + 1 });
+            records.push(ImportRecord { date, payee, amount, raw_row: row + 1, source_line: row + 1, notes: None });
+        }
+
+        // A statement that plainly *has* transaction rows and yielded none of
+        // them is a parse failure, not an empty statement (report `B:B-06b`).
+        // This parser keeps its own capture loop, so `B:B-06`'s guard in
+        // `pdf_common` never covered it: an Amex layout rendered without the
+        // "$" the pattern requires dropped every row while the import reported
+        // "0 new" and exited 0.
+        if records.is_empty() && super::pdf_common::looks_like_a_transaction_row(text) {
+            return Err(GleanError::CsvError(
+                "no transaction rows matched the amex layout".to_string()
+            ));
         }
         Ok(records)
     }
@@ -59,6 +71,24 @@ mod tests {
     use std::str::FromStr;
 
     const FIXTURE: &str = include_str!("../../../tests/sample/import/amex_layout.txt");
+    const NO_DOLLAR: &str = include_str!(
+        "../../../tests/sample/import/amex_no_dollar_layout.txt"
+    );
+
+    #[test]
+    fn b_06b_rows_that_miss_the_pattern_are_an_error_not_a_silent_drop() {
+        // B-06b: the Amex pattern requires a "$" in the amount column. A
+        // statement rendered without one matches nothing, and every readable
+        // transaction line was discarded in silence while the import reported
+        // success. This is the same shape B-06 fixed in `pdf_common` and
+        // `chase_checking_pdf`, left standing in this parser.
+        let err = AmexPdfParser.parse_text(NO_DOLLAR).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no transaction rows matched the amex layout"),
+            "expected a no-rows-matched error, got: {msg}"
+        );
+    }
 
     #[test]
     fn parses_four_transactions() {

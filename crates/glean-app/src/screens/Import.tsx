@@ -2,7 +2,10 @@ import { useState, useEffect, useMemo } from 'react';
 import * as api from '../api';
 import { mergeTags } from '../helpers';
 import { usePlatform } from '../hooks/usePlatform';
-import type { ImportPreviewDto, ImportResultDto, FolderImportSummary, FolderImportResult, Transaction, CsvPreview } from '../types';
+import { useUndo, LocusUndo } from '../undo';
+import { useBusy } from '../hooks/useBusy';
+import PaystubSplit from '../components/PaystubSplit';
+import type { ImportPreviewDto, ImportResultDto, FolderImportSummary, FolderImportResult, Transaction, CsvPreview, SupportedFormats } from '../types';
 import type { ScreenProps } from '../App';
 import ColumnMappingForm from '../components/ColumnMappingForm';
 
@@ -13,7 +16,7 @@ function isUnrecognizedCsvError(err: unknown): boolean {
   return /unrecognized|unknown institution|could not detect|unsupported csv/i.test(msg);
 }
 
-export default function Import({ reload }: ScreenProps) {
+export default function Import({ reload, reloadKey }: ScreenProps) {
   const isMobile = usePlatform();
   const [preview, setPreview]             = useState<ImportPreviewDto | null>(null);
   const [result, setResult]               = useState<ImportResultDto | null>(null);
@@ -21,9 +24,21 @@ export default function Import({ reload }: ScreenProps) {
   const [folderResult, setFolderResult]   = useState<FolderImportResult | null>(null);
   const [pdfAvailable, setPdfAvailable]   = useState<boolean | null>(null);
   const [loading, setLoading]             = useState(false);
+  // The three commit paths write journals; `loading` covers the read-only
+  // preview/pick paths too. Confirming an import twice would append the batch
+  // twice, and `loading` only disables a control AFTER a re-render, so the
+  // commits go through `run` as well (WP-31d).
+  const [busy, run]                       = useBusy();
   const [error, setError]                 = useState<string | null>(null);
   // Undo banner state — cleared when the user dismisses or picks a new file.
   const [undoMessage, setUndoMessage]     = useState<string | null>(null);
+  // The undo-history id of the import just committed (single file or
+  // folder): the "Undo import" button undoes exactly that entry (WP-01/07).
+  // The header's Undo reaches it from any screen, so leaving this one no
+  // longer loses the way back (persona S-5).
+  const [resultUndoId, setResultUndoId]   = useState<string | null>(null);
+  const [folderUndoId, setFolderUndoId]   = useState<string | null>(null);
+  const undoCtx = useUndo();
   // Amazon order-history import — separate flow (no preview/commit step).
   const [amazonMessage, setAmazonMessage] = useState<string | null>(null);
   const [amazonCount, setAmazonCount]     = useState<number | null>(null);
@@ -44,6 +59,16 @@ export default function Import({ reload }: ScreenProps) {
       .then(ok => setPdfAvailable(ok))
       .catch(() => setPdfAvailable(false));
   }, []);
+
+  // What the importer reads, from the importer itself — never a hand-typed list.
+  const [supported, setSupported] = useState<SupportedFormats | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    api.getSupportedFormats()
+      .then(f => { if (!cancelled) setSupported(f); })
+      .catch(() => { /* non-fatal: the hint just isn't shown */ });
+    return () => { cancelled = true; };
+  }, [reloadKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -91,125 +116,167 @@ export default function Import({ reload }: ScreenProps) {
     resetPreviewState();
   }
 
-  // The native side opens the file dialog; a cancel resolves to null and
-  // leaves the screen as it was.
+  // The pick handlers go through `run` for the same reason the commits do
+  // (WP-31d): `disabled={loading}` only exists after a re-render, so two clicks
+  // in one tick both reach the handler. That used to mean two previews in
+  // flight against one backend slot, and since the commands run concurrently
+  // they can finish in either order, so the preview on screen need not be the
+  // one the slot holds. The token makes that refusable rather than silent; this
+  // gate stops it happening at all. The whole handler is inside `run`, native
+  // file dialog included: the ref is set before the first `await`. The native
+  // side opens the dialog; a cancel resolves to null and leaves the screen as
+  // it was.
   async function handlePickFile(fileType: 'csv' | 'pdf') {
-    setLoading(true);
-    setError(null);
-    try {
-      const p = await api.importPreview(fileType);
-      if (!p) return;
-      clearImportState();
-      setPreview(p);
-    } catch (e) {
-      clearImportState();
-      // CSV-only: if the built-in detector failed, offer the column-mapping
-      // form instead of just giving up. PDF errors still show the raw error.
-      if (fileType === 'csv' && isUnrecognizedCsvError(e)) {
-        try {
-          setColumnPreview(await api.previewCsvColumns());
-        } catch (e2) {
-          setError(e2 instanceof Error ? e2.message : String(e2));
+    await run(async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const p = await api.importPreview(fileType);
+        if (!p) return;
+        clearImportState();
+        setPreview(p);
+      } catch (e) {
+        clearImportState();
+        // CSV-only: if the built-in detector failed, offer the column-mapping
+        // form instead of just giving up. PDF errors still show the raw error.
+        if (fileType === 'csv' && isUnrecognizedCsvError(e)) {
+          try {
+            setColumnPreview(await api.previewCsvColumns());
+          } catch (e2) {
+            setError(e2 instanceof Error ? e2.message : String(e2));
+          }
+        } else {
+          setError(e instanceof Error ? e.message : String(e));
         }
-      } else {
-        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
+    });
   }
 
   async function handleAmazonImport() {
-    setLoading(true);
-    setError(null);
-    try {
-      const added = await api.importAmazonOrders();
-      if (added === null) return;
-      const total = await api.listAmazonOrdersCount().catch(() => null);
-      setAmazonCount(total);
-      setAmazonMessage(
-        added > 0
-          ? `Imported ${added} Amazon order${added === 1 ? '' : 's'}. Review your Amazon charges to see item details.`
-          : 'No new Amazon orders — the file appears to have already been imported.',
-      );
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
+    await run(async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const added = await api.importAmazonOrders();
+        if (added === null) return;
+        const total = await api.listAmazonOrdersCount().catch(() => null);
+        setAmazonCount(total);
+        setAmazonMessage(
+          added > 0
+            ? `Imported ${added} Amazon order${added === 1 ? '' : 's'}. Review your Amazon charges to see item details.`
+            : 'No new Amazon orders — the file appears to have already been imported.',
+        );
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setLoading(false);
+      }
+    });
   }
 
   async function handlePickFolder() {
-    setLoading(true);
-    setError(null);
-    try {
-      const summary = await api.importFolderPreview();
-      if (!summary) return;
-      clearImportState();
-      setFolderSummary(summary);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setLoading(false);
-    }
+    await run(async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const summary = await api.importFolderPreview();
+        if (!summary) return;
+        clearImportState();
+        setFolderSummary(summary);
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setLoading(false);
+      }
+    });
   }
 
   async function handleCommit() {
     if (!preview) return;
-    setLoading(true);
-    setError(null);
-    try {
-      // Build overrides from rowTags — only include rows that have any tags
-      const overrides = preview.new_transactions
-        .map(tx => ({
-          tx_id: tx.id,
-          tags:  rowTags[tx.id] ?? [],
-        }))
-        .filter(o => o.tags.length > 0);
-      const r = await api.importCommit(overrides.length > 0 ? overrides : undefined);
-      setResult(r);
-      setPreview(null);
-      resetPreviewState();
-      try { await api.reloadStore(); } catch { /* stale cache */ }
-      reload();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
+    // Read the token out here: it is the preview that was on screen when the
+    // button was clicked that we are committing, and naming it is what stops
+    // the backend writing a different one.
+    const previewToken = preview.preview_token;
+    await run(async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        // Build overrides from rowTags — only include rows that have any tags
+        const overrides = preview.new_transactions
+          .map(tx => ({
+            tx_id: tx.id,
+            tags:  rowTags[tx.id] ?? [],
+          }))
+          .filter(o => o.tags.length > 0);
+        const r = await api.importCommit(
+          previewToken, overrides.length > 0 ? overrides : undefined);
+        setResult(r);
+        setResultUndoId(r.batch_id ? await undoCtx.latestId() : null);
+        setPreview(null);
+        resetPreviewState();
+        try { await api.reloadStore(); } catch { /* stale cache */ }
+        reload();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setLoading(false);
+      }
+    });
   }
 
   async function handleUndo() {
-    if (!result?.batch_id) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const r = await api.undoImportBatch(result.batch_id);
-      setUndoMessage(`Undone — removed ${r.tx_removed} transactions.`);
-      setResult(null);
-      try { await api.reloadStore(); } catch { /* stale cache */ }
-      reload();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
+    // Read the id out here: inside the closure `result` is no longer narrowed,
+    // and it is the batch as it stood when the button was clicked that we undo.
+    const batchId = result?.batch_id;
+    const count = result?.imported_count ?? 0;
+    if (!batchId) return;
+    await run(async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        if (resultUndoId) {
+          // The universal history: exact, and redoable from the header.
+          const info = await undoCtx.undo(resultUndoId);
+          if (!info) return; // refused — the header says why
+          setUndoMessage(`Undone — removed ${count} transactions. Redo puts them back.`);
+        } else {
+          // No history entry to name (an older glean wrote this batch):
+          // strip its transactions, which is itself an undoable change.
+          const r = await api.undoImportBatch(batchId);
+          setUndoMessage(`Undone — removed ${r.tx_removed} transactions.`);
+        }
+        setResult(null);
+        try { await api.reloadStore(); } catch { /* stale cache */ }
+        reload();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setLoading(false);
+      }
+    });
   }
 
   async function handleFolderCommit() {
-    setLoading(true);
-    setError(null);
-    try {
-      const r = await api.importFolderCommit();
-      setFolderResult(r);
-      setFolderSummary(null);
-      try { await api.reloadStore(); } catch { /* stale cache */ }
-      reload();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
+    const previewToken = folderSummary?.preview_token;
+    if (!previewToken) return;
+    await run(async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const r = await api.importFolderCommit(previewToken);
+        setFolderResult(r);
+        setFolderUndoId(r.committed > 0 ? await undoCtx.latestId() : null);
+        setFolderSummary(null);
+        try { await api.reloadStore(); } catch { /* stale cache */ }
+        reload();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setLoading(false);
+      }
+    });
   }
 
   // ── Selection handling ─────────────────────────────────────────────────────
@@ -271,16 +338,16 @@ export default function Import({ reload }: ScreenProps) {
       {/* File picker buttons — desktop only */}
       {!isMobile && (
         <div style={{ display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
-          <button className="btn-primary" onClick={() => handlePickFile('csv')} disabled={loading}>
+          <button className="btn-primary" onClick={() => handlePickFile('csv')} disabled={loading || busy}>
             Choose CSV File
           </button>
-          <button className="btn-secondary" onClick={() => handlePickFile('pdf')} disabled={loading || pdfAvailable === false}>
+          <button className="btn-secondary" onClick={() => handlePickFile('pdf')} disabled={loading || busy || pdfAvailable === false}>
             Choose PDF File
           </button>
-          <button className="btn-secondary" onClick={handlePickFolder} disabled={loading}>
-            Import Folder
+          <button className="btn-secondary" onClick={handlePickFolder} disabled={loading || busy}>
+            Import folder
           </button>
-          <button className="btn-secondary" onClick={handleAmazonImport} disabled={loading}>
+          <button className="btn-secondary" onClick={handleAmazonImport} disabled={loading || busy}>
             🛒 Amazon order history
           </button>
           {(preview || folderSummary || columnPreview) && (
@@ -293,7 +360,7 @@ export default function Import({ reload }: ScreenProps) {
 
       {/* Amazon order-history status line (desktop only, compact) */}
       {!isMobile && amazonCount !== null && amazonCount > 0 && (
-        <div style={{ fontSize: 11, color: 'var(--text-dim)', marginBottom: 12 }}>
+        <div style={{ fontSize: '0.7333rem', color: 'var(--text-dim)', marginBottom: 12 }}>
           {amazonCount} Amazon order{amazonCount === 1 ? '' : 's'} stored for lookup.
         </div>
       )}
@@ -304,7 +371,7 @@ export default function Import({ reload }: ScreenProps) {
           <div style={{ color: 'var(--positive)', fontWeight: 700, marginBottom: 8 }}>
             {amazonMessage}
           </div>
-          <button className="btn-secondary" style={{ fontSize: 12 }}
+          <button className="btn-secondary" style={{ fontSize: '0.8rem' }}
                   onClick={() => setAmazonMessage(null)}>Dismiss</button>
         </div>
       )}
@@ -312,9 +379,9 @@ export default function Import({ reload }: ScreenProps) {
       {/* Mobile: share instructions */}
       {isMobile && !preview && !folderSummary && !loading && !result && !folderResult && (
         <div className="card" style={{ textAlign: 'center', padding: '32px 24px', marginBottom: 20 }}>
-          <div style={{ fontSize: 32, marginBottom: 12 }}>↑</div>
+          <div style={{ fontSize: '2.1333rem', marginBottom: 12 }}>↑</div>
           <div style={{ fontWeight: 600, marginBottom: 8 }}>Share files from your Files app to import</div>
-          <div style={{ fontSize: 13, color: 'var(--text-dim)' }}>
+          <div style={{ fontSize: '0.8667rem', color: 'var(--text-dim)' }}>
             Open your CSV or PDF statement in the Files app, tap Share, and choose Glean.
           </div>
         </div>
@@ -336,7 +403,7 @@ export default function Import({ reload }: ScreenProps) {
       {undoMessage && !loading && (
         <div className="card" style={{ marginBottom: 20 }}>
           <div style={{ color: 'var(--positive)', fontWeight: 700, marginBottom: 8 }}>{undoMessage}</div>
-          <button className="btn-secondary" style={{ fontSize: 12 }}
+          <button className="btn-secondary" style={{ fontSize: '0.8rem' }}
                   onClick={() => setUndoMessage(null)}>Dismiss</button>
         </div>
       )}
@@ -345,18 +412,25 @@ export default function Import({ reload }: ScreenProps) {
       {result && (
         <div className="card" style={{ marginBottom: 20 }}>
           <div style={{ color: 'var(--positive)', fontWeight: 700, marginBottom: 8 }}>Import complete</div>
-          <div style={{ fontSize: 13, color: 'var(--text-dim)' }}>
+          <div style={{ fontSize: '0.8667rem', color: 'var(--text-dim)' }}>
             <div>Imported: {result.imported_count} transactions</div>
             <div>Duplicates skipped: {result.duplicate_count}</div>
-            <div style={{ marginTop: 8, fontSize: 12 }}>Journal: {result.journal_path}</div>
-            <div style={{ fontSize: 12 }}>Statement: {result.statement_path}</div>
+            {(result.deposits_voided ?? 0) > 0 && (
+              <div>Bank deposits voided (the paystub books them): {result.deposits_voided}</div>
+            )}
+            <div style={{ marginTop: 8, fontSize: '0.8rem' }}>
+              {(result.journal_paths ?? []).length > 1 ? 'Journals:' : 'Journal:'}{' '}
+              {(result.journal_paths ?? []).length === 0 && '—'}
+              {(result.journal_paths ?? []).map(p => <div key={p}>{p}</div>)}
+            </div>
+            <div style={{ fontSize: '0.8rem' }}>Statement: {result.statement_path ?? '—'}</div>
           </div>
           <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-            <button className="btn-secondary" style={{ fontSize: 12 }}
+            <button className="btn-secondary" style={{ fontSize: '0.8rem' }}
                     onClick={() => setResult(null)}>Import another</button>
             {result.batch_id && (
-              <button className="btn-secondary" style={{ fontSize: 12 }}
-                      onClick={handleUndo} disabled={loading}>
+              <button className="btn-secondary" style={{ fontSize: '0.8rem' }}
+                      onClick={handleUndo} disabled={loading || busy}>
                 Undo import
               </button>
             )}
@@ -368,7 +442,7 @@ export default function Import({ reload }: ScreenProps) {
       {folderResult && (
         <div className="card" style={{ marginBottom: 20 }}>
           <div style={{ color: 'var(--positive)', fontWeight: 700, marginBottom: 8 }}>Folder import complete</div>
-          <div style={{ fontSize: 13, color: 'var(--text-dim)' }}>
+          <div style={{ fontSize: '0.8667rem', color: 'var(--text-dim)' }}>
             <div>Files committed: {folderResult.committed}</div>
             <div>Total imported: {folderResult.total_imported} transactions</div>
             <div>Duplicates skipped: {folderResult.total_duplicates}</div>
@@ -378,8 +452,15 @@ export default function Import({ reload }: ScreenProps) {
               </div>
             )}
           </div>
-          <button className="btn-secondary" style={{ marginTop: 12, fontSize: 12 }}
-                  onClick={() => setFolderResult(null)}>Import more</button>
+          <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+            <button className="btn-secondary" style={{ fontSize: '0.8rem' }}
+                    onClick={() => setFolderResult(null)}>Import more</button>
+            <LocusUndo id={folderUndoId} label="Undo folder import"
+                       onDone={() => {
+                         setUndoMessage(`Undone — removed ${folderResult.total_imported} transactions. Redo puts them back.`);
+                         setFolderResult(null);
+                       }} />
+          </div>
         </div>
       )}
 
@@ -396,13 +477,13 @@ export default function Import({ reload }: ScreenProps) {
               )}
             </div>
             {folderSummary.per_file.map((f, i) => (
-              <div key={i} style={{ fontSize: 12, color: f.error ? 'var(--danger)' : 'var(--text-dim)', marginBottom: 2 }}>
+              <div key={i} style={{ fontSize: '0.8rem', color: f.error ? 'var(--danger)' : 'var(--text-dim)', marginBottom: 2 }}>
                 {f.file_name} — {f.error ?? `${f.institution_slug}: ${f.new_count} new, ${f.duplicate_count} dup`}
               </div>
             ))}
           </div>
           {folderSummary.total_new > 0 ? (
-            <button className="btn-primary" onClick={handleFolderCommit}>
+            <button className="btn-primary" onClick={handleFolderCommit} disabled={busy}>
               Confirm All — import {folderSummary.total_new} transactions
             </button>
           ) : (
@@ -418,25 +499,29 @@ export default function Import({ reload }: ScreenProps) {
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div>
                 <div style={{ fontWeight: 700 }}>{preview.institution_slug}</div>
-                <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>{preview.source_path}</div>
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>{preview.source_path}</div>
               </div>
-              <div style={{ textAlign: 'right', fontSize: 13 }}>
+              <div style={{ textAlign: 'right', fontSize: '0.8667rem' }}>
                 <div style={{ color: 'var(--positive)' }}>{preview.new_count} new</div>
                 <div style={{ color: 'var(--dim)' }}>{preview.duplicate_count} duplicates skipped</div>
               </div>
             </div>
-            <div style={{ fontSize: 12, color: 'var(--text-dim)', marginTop: 8 }}>
-              → {preview.journal_path}
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-dim)', marginTop: 8 }}>
+              {(preview.journal_paths ?? []).length === 0 && '→ —'}
+              {(preview.journal_paths ?? []).map(p => <div key={p}>→ {p}</div>)}
             </div>
           </div>
 
+          {preview.paystub && preview.new_transactions[0] ? (
+            <PaystubSplit stub={preview.paystub} tx={preview.new_transactions[0]} />
+          ) : (<>
           <table className="data-table" style={{ marginBottom: 16 }}>
             <thead>
               <tr>
                 <th style={{ width: 32 }}></th>
                 <th>Date</th>
                 <th>Payee</th>
-                <th style={{ textAlign: 'right' }}>Amount</th>
+                <th style={{ textAlign: 'right' }}>Money in/out</th>
                 <th>Category</th>
                 <th>Tags</th>
               </tr>
@@ -445,6 +530,7 @@ export default function Import({ reload }: ScreenProps) {
               {preview.new_transactions.slice(0, 50).map((tx, idx) => (
                 <ImportRow
                   key={tx.id}
+                  statementAmount={preview.statement_amounts?.[tx.id]}
                   idx={idx}
                   tx={tx}
                   isSelected={selected.has(tx.id)}
@@ -456,13 +542,20 @@ export default function Import({ reload }: ScreenProps) {
               ))}
             </tbody>
           </table>
+          {preview.statement_total !== undefined && preview.new_count > 0 && (
+            <div style={{ fontSize: '0.8667rem', marginBottom: 12 }}>
+              Total {api.fmtUsd(preview.statement_total)} — net change to {preview.institution_account}
+              <span style={{ color: 'var(--text-dim)' }}> (money in +, money out −)</span>
+            </div>
+          )}
+          </>)}
           {preview.new_count > 50 && (
-            <div style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 12 }}>
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-dim)', marginBottom: 12 }}>
               … and {preview.new_count - 50} more
             </div>
           )}
           {preview.new_count > 0 ? (
-            <button className="btn-primary" onClick={handleCommit}>
+            <button className="btn-primary" onClick={handleCommit} disabled={busy}>
               Confirm — import {preview.new_count} transactions
             </button>
           ) : (
@@ -488,7 +581,7 @@ export default function Import({ reload }: ScreenProps) {
             borderRadius: 'var(--radius)',
             boxShadow: '0 4px 16px rgba(0,0,0,0.24)',
             zIndex: 50,
-            fontSize: 13,
+            fontSize: '0.8667rem',
           }}
         >
           <span style={{ fontWeight: 600 }}>{selected.size} selected</span>
@@ -500,7 +593,7 @@ export default function Import({ reload }: ScreenProps) {
             onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); applyBulkTag(); } }}
             style={{
               fontFamily: 'var(--font-mono)',
-              fontSize: 12,
+              fontSize: '0.8rem',
               padding: '4px 8px',
               border: '1px solid var(--border)',
               borderRadius: 'var(--radius)',
@@ -510,7 +603,7 @@ export default function Import({ reload }: ScreenProps) {
           <button
             type="button"
             className="btn-primary"
-            style={{ fontSize: 12 }}
+            style={{ fontSize: '0.8rem' }}
             onClick={applyBulkTag}
           >
             Apply
@@ -518,7 +611,7 @@ export default function Import({ reload }: ScreenProps) {
           <button
             type="button"
             className="btn-secondary"
-            style={{ fontSize: 12 }}
+            style={{ fontSize: '0.8rem' }}
             onClick={clearSelection}
             aria-label="Clear selection"
           >
@@ -528,9 +621,18 @@ export default function Import({ reload }: ScreenProps) {
       )}
 
       {!preview && !result && !loading && !error && !folderSummary && !folderResult && (
-        <div style={{ color: 'var(--text-dim)', fontSize: 13, padding: '20px 0' }}>
-          Supported CSV: Chase Checking, Chase Sapphire, Amex, Discover, Capital One, Venmo, Fidelity<br />
-          Supported PDF: Chase Checking, Chase Sapphire, Amex
+        <div style={{ color: 'var(--text-dim)', fontSize: '0.8667rem', padding: '20px 0' }}>
+          {supported && (
+            <>
+              <div>CSV: {supported.csv.join(', ')}</div>
+              <div>PDF: {supported.pdf.join(', ')}{supported.pdf_available ? '' : ' (needs pdftotext, not found)'}</div>
+              {supported.custom.length > 0 && <div>Your custom parsers: {supported.custom.join(', ')}</div>}
+            </>
+          )}
+          <div style={{ marginTop: 8 }}>
+            Bank missing? Choose its CSV anyway — glean will ask you to map its columns
+            once, and remember them as a custom parser.
+          </div>
         </div>
       )}
     </div>
@@ -546,8 +648,10 @@ interface ImportRowProps {
   tags:         string[];
   allTags:      string[];
   onTagsChange: (next: string[]) => void;
+  /** The statement's own amount (money in +); the category leg's is opposite. */
+  statementAmount?: string;
 }
-function ImportRow({ tx, isSelected, onToggle, tags, allTags, onTagsChange }: ImportRowProps) {
+function ImportRow({ tx, isSelected, onToggle, tags, allTags, onTagsChange, statementAmount }: ImportRowProps) {
   const p = tx.postings.find(p =>
     p.account.startsWith('expenses:') || p.account.startsWith('income:')
   ) ?? tx.postings[0];
@@ -568,8 +672,11 @@ function ImportRow({ tx, isSelected, onToggle, tags, allTags, onTagsChange }: Im
       </td>
       <td style={{ color: 'var(--text-dim)' }}>{tx.date}</td>
       <td>{tx.payee}</td>
-      <td style={{ textAlign: 'right' }}>{api.fmtUsd(p?.amount)}</td>
-      <td style={{ fontSize: 12, color: 'var(--text-dim)' }}>{p?.account}</td>
+      {/* No fallback to the posting amount: that is the category leg, whose
+          sign is the opposite of the statement's — a missing value shows '—'
+          rather than quietly bringing the inverted sign back. */}
+      <td style={{ textAlign: 'right' }}>{statementAmount !== undefined ? api.fmtUsd(statementAmount) : '—'}</td>
+      <td style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>{p?.account}</td>
       <td>
         <InlineTagEditor tags={tags} allTags={allTags} onChange={onTagsChange} />
       </td>
@@ -619,34 +726,12 @@ function InlineTagEditor({ tags, allTags, onChange }: InlineTagEditorProps) {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3, alignItems: 'center' }}>
         {tags.map(t => (
-          <span
-            key={t}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 3,
-              padding: '1px 5px',
-              fontSize: 10,
-              background: 'var(--teal)',
-              color: '#fff',
-              borderRadius: 'var(--radius)',
-              fontFamily: 'var(--font-mono)',
-            }}
-          >
+          <span key={t} className="tag-chip">
             {t}
             <button
               type="button"
               aria-label={`Remove ${t}`}
               onClick={() => removeTag(t)}
-              style={{
-                background: 'transparent',
-                border: 'none',
-                color: '#fff',
-                cursor: 'pointer',
-                padding: 0,
-                fontSize: 11,
-                lineHeight: 1,
-              }}
             >
               ×
             </button>
@@ -662,7 +747,7 @@ function InlineTagEditor({ tags, allTags, onChange }: InlineTagEditorProps) {
           style={{
             flex: '1 0 80px',
             minWidth: 80,
-            fontSize: 10,
+            fontSize: '0.6667rem',
             fontFamily: 'var(--font-mono)',
             border: '1px dashed var(--border)',
             background: 'transparent',
@@ -679,7 +764,7 @@ function InlineTagEditor({ tags, allTags, onChange }: InlineTagEditorProps) {
               type="button"
               onClick={() => addTag(s)}
               style={{
-                fontSize: 9,
+                fontSize: '0.6rem',
                 padding: '1px 4px',
                 background: 'var(--surface2)',
                 border: '1px solid var(--border)',

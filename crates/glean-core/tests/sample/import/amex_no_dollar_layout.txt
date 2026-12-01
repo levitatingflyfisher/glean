@@ -1,0 +1,14 @@
+American Express
+
+Account Ending 1004
+
+New Charges
+
+Date        Description                                            Amount
+
+01/02/26    AMAZON.COM AMZN.COM/BILL WA                            47.83
+01/05/26    WHOLE FOODS MARKET #0123 AUSTIN TX                     62.41
+
+Payments and Credits
+
+01/10/26    ONLINE PAYMENT - THANK YOU                           -500.00

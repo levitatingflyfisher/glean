@@ -61,6 +61,56 @@ pub struct ReconciliationResult {
     pub marker_id: Uuid,
 }
 
+/// How many days after the statement date [`ReconcileCheck::after`] looks.
+/// A bank's statement can carry a row the ledger dates a few days later
+/// (posting date vs transaction date); a week covers every lag seen so far.
+pub const AFTER_WINDOW_DAYS: i64 = 7;
+
+/// One transaction a reconciliation diagnosis points at.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ReconcileRow {
+    pub id:       Uuid,
+    pub date:     NaiveDate,
+    pub payee:    String,
+    /// What the row changed the account (tree) by — raw, hledger sign.
+    pub amount:   Decimal,
+    pub reviewed: bool,
+    /// This row alone accounts for the whole difference: removing it (a row
+    /// in the balance) or counting it (a row just after the date) would make
+    /// the ledger agree with the statement.
+    pub explains: bool,
+}
+
+/// The read-only comparison behind `glean reconcile`: the ledger's balance
+/// against a statement's, and — when they differ — the rows most likely to
+/// be why. Every amount is raw (hledger sign: a card you owe on is negative);
+/// surfaces turn it to the household side with
+/// [`crate::household::AccountBalanceView`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ReconcileCheck {
+    pub account:    String,
+    pub as_of:      NaiveDate,
+    /// The ledger's balance of the account tree on `as_of`.
+    pub ledger:     Decimal,
+    /// The statement balance the caller supplied.
+    pub statement:  Decimal,
+    /// `ledger − statement`; zero when they agree.
+    pub difference: Decimal,
+    pub matches:    bool,
+    /// The latest reconciliation marker, if any: `(date, balance)`.
+    pub last:       Option<(NaiveDate, Decimal)>,
+    /// Pending (`!`) rows on the account dated on or before `as_of` and after
+    /// the last marker — entries nobody has checked yet.
+    pub pending:    Vec<ReconcileRow>,
+    /// Rows on the account dated in the [`AFTER_WINDOW_DAYS`] after `as_of`:
+    /// not in the ledger's balance, possibly in the statement's.
+    pub after:      Vec<ReconcileRow>,
+    /// Rows in the balance (after the last marker) whose amount is exactly
+    /// the difference — the duplicate or misdated row, when there is one.
+    /// Pending rows that qualify are listed under `pending` instead.
+    pub same_amount: Vec<ReconcileRow>,
+}
+
 /// Payee assigned to every reconciliation marker. Well-known so the store
 /// can recognize markers without a dedicated schema column.
 pub const MARKER_PAYEE: &str = "Reconciliation";
@@ -69,9 +119,19 @@ pub const MARKER_PAYEE: &str = "Reconciliation";
 /// Full tag format: `reconciled-balance:<decimal>`.
 pub const BALANCE_TAG_PREFIX: &str = "reconciled-balance:";
 
-/// Sum of every posting to `account` dated on or before `as_of`, in the
-/// account's native sign convention (assets/expenses positive, liabilities/
-/// income negative).
+/// Sum of every posting to `account` **and its subtree** dated on or before
+/// `as_of`, in the account's native sign convention (assets/expenses positive,
+/// liabilities/income negative).
+///
+/// Tree semantics, matching hledger's `bal <acct>` and glean's own
+/// `sum_postings_by_prefix_monthly`. Report `C:C-04`: the predicate used to be
+/// `p.account = ?1` alone, so reconciling `assets:checking` saw none of
+/// `assets:checking:chase` — and a parent with no direct postings of its own
+/// (the usual case in a real journal) reconciled against zero, making every
+/// statement balance a mismatch.
+///
+/// The `':'` in the LIKE pattern is what makes this a segment match rather than
+/// a string prefix: `assets:checkingX` is a different account, not a child.
 ///
 /// TEXT amounts are pulled from SQLite and summed via `Decimal::from_str` —
 /// never via `CAST(amount AS REAL)`, which silently quantizes cents to floats.
@@ -86,7 +146,7 @@ pub fn compute_journal_balance(
         "SELECT p.amount
          FROM postings p
          JOIN transactions t ON p.transaction_id = t.id
-         WHERE p.account = ?1
+         WHERE (p.account = ?1 OR p.account LIKE ?1 || ':%')
            AND t.date <= ?2",
     )?;
     let amounts: Vec<String> = stmt
@@ -127,7 +187,7 @@ pub fn format_marker_transaction(
     out.push_str(&format!("{} * {}\n", date.format("%Y-%m-%d"), MARKER_PAYEE));
     out.push_str(&format!("    ; glean-id: {}\n", id));
     out.push_str(&format!(
-        "    {:<44} $0.00  ; {}{}\n",
+        "    {:<43}  $0.00  ; {}{}\n",
         account, BALANCE_TAG_PREFIX, rounded
     ));
     out.push('\n');

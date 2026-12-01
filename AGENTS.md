@@ -74,7 +74,7 @@ The short version, by concern:
 | **The domain model** | `glean-core/src/models/` (`transaction.rs`, `account.rs`, `config.rs`, `split.rs`) |
 | **Reading/writing journal files** | `glean-core/src/parser/` (`journal.rs`, `metadata.rs`, `accounts.rs`), `importer/writer.rs`, `journal_rewriter.rs` |
 | **Importing a statement** | `glean-core/src/importer/` — `pipeline.rs` (orchestration), `parsers/*` (one file per bank), `detector.rs`, `duplicates.rs`, `categorizer.rs`, `builder.rs` |
-| **Analytics / budgeting** | `glean-core/src/analytics/` (`five_numbers.rs`, `envelopes.rs`, `tbb.rs`, `tithing.rs`, `reports.rs`) |
+| **Analytics / budgeting** | `glean-core/src/analytics/` (`five_numbers.rs`, `envelopes.rs`, `tbb.rs`, `tithing.rs`, `reports.rs`, `basis.rs` — the As paid / Spread out switch and the `spread:` / `spread-end:` / `life:` tags, `buckets.rs` — needs / wants / savings, `pace.rs`, `safe_to_spend.rs`) |
 | **Safety-critical text handling** | `importer/writer.rs::sanitize_journal_text`, `export.rs::neutralize`, `store.rs::validate_account_name` / `validate_tag` |
 | **The public API every surface uses** | `glean-core/src/store.rs` (`GleanStore`) |
 | **The CLI** | `glean-cli/src/main.rs` (arg parsing), `glean-cli/src/cli/*` (subcommands) |
@@ -83,6 +83,13 @@ The short version, by concern:
 | **The desktop app (frontend)** | `glean-app/src/` (`App.tsx`, `screens/*`, `components/*`, `api.ts`) |
 | **The Android build** | `glean-app/src-tauri/gen/android/`, `glean-app/src-tauri/src/mobile.rs` |
 | **The read-only web viewer** | `web-viewer/` (`index.html`, `app.js`, `build.sh`), `glean-wasm/src/lib.rs`, `glean-core-wasm/Cargo.toml` |
+
+**Before designing a budgeting or reporting feature, check what already ships.**
+Spreading big purchases over time, sinking funds (envelope goals), needs/wants/
+savings buckets, tags, reconciling against statements and notes all exist; the
+table in [Operate a household's ledger](docs/how-to/operate-glean-as-an-agent.md)
+maps everyday requests to them. That guide is also the one to read before
+working on someone's real data rather than on the code.
 
 Docs are organized [Diátaxis](https://diataxis.fr/)-style — see
 [docs/README.md](docs/README.md) for the tutorials / how-to / reference /

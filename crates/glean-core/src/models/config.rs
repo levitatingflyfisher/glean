@@ -1,18 +1,59 @@
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// `[tithing]`. Every field — and the section itself — may be omitted; the
+/// defaults are the how-to's minimal config: base `income:salary`, nothing
+/// excluded, rate 0 (tithing off), paid to `expenses:giving:tithing`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TithingConfig {
+    #[serde(default = "default_base_accounts")]
     pub base_accounts: Vec<String>,
+    #[serde(default)]
     pub exclude_accounts: Vec<String>,
+    #[serde(default)]
     pub rate: f64,
+    /// Accounts whose postings count as tithing paid. Defaults to
+    /// `["expenses:giving:tithing"]`, the account the Paid figure was
+    /// hard-coded to before this setting existed, so older configs behave
+    /// identically.
+    #[serde(default = "default_paid_accounts")]
+    pub paid_accounts: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub fn default_paid_accounts() -> Vec<String> { vec!["expenses:giving:tithing".to_string()] }
+fn default_base_accounts() -> Vec<String> { vec!["income:salary".to_string()] }
+
+impl Default for TithingConfig {
+    fn default() -> Self {
+        Self {
+            base_accounts: default_base_accounts(),
+            exclude_accounts: Vec::new(),
+            rate: 0.0,
+            paid_accounts: default_paid_accounts(),
+        }
+    }
+}
+
+/// `[sync]`. May be omitted; nothing in glean reads these beyond parsing them
+/// (journals are found next to glean.toml and the cache is in memory), so the
+/// defaults are the conventional `"."` and `":memory:"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncConfig {
+    #[serde(default = "default_journal_dir")]
     pub journal_dir: String,
+    #[serde(default = "default_cache_path")]
     pub cache_path: String,
+    #[serde(default)]
     pub watch: Option<bool>,
+}
+
+fn default_journal_dir() -> String { ".".to_string() }
+fn default_cache_path() -> String { ":memory:".to_string() }
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self { journal_dir: default_journal_dir(), cache_path: default_cache_path(), watch: None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,14 +68,40 @@ pub struct ImportConfig {
     /// e.g. "chase-checking" → "assets:checking:chase"
     #[serde(default)]
     pub accounts: HashMap<String, String>,
-    /// Where statement copies are written (relative to journal_dir parent).
-    /// Defaults to "../statements" from journal_dir.
+    /// Where statement copies are written, resolved **relative to `journal_dir`**
+    /// — `statements_dir = "my-statements"` writes into
+    /// `<journal_dir>/my-statements`. Unset, the destination is
+    /// `<journal_dir>/../statements`, a sibling of the data directory.
+    ///
+    /// Report `B:B-15`: this comment used to say "relative to journal_dir
+    /// parent", which no code had ever implemented — built-in institutions
+    /// ignored the field entirely and custom parsers joined it to `journal_dir`.
+    /// One rule now, in `importer::writer::statement_dest`, and this is it.
     #[serde(default)]
     pub statements_dir: Option<String>,
     /// User-defined column-mapping parsers for banks Glean doesn't ship with.
     /// Each `[[import.custom_parser]]` table becomes one entry.
     #[serde(default, rename = "custom_parser")]
     pub custom_parsers: Vec<CustomParserConfig>,
+    /// `[import.dedup]` — how strictly incoming rows are matched to the ledger.
+    #[serde(default)]
+    pub dedup: ImportDedupConfig,
+}
+
+/// `[import.dedup]`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ImportDedupConfig {
+    /// Ledger accounts whose rows are matched against their own statement
+    /// only. For a listed account an incoming row may match an existing row
+    /// only when that row has the same `glean-import-source` as this import,
+    /// or has no source / `manual` (entered by hand). Rows imported from any
+    /// other source never match. Empty by default: every source matches.
+    ///
+    /// Use it for an account that two exports describe differently (a wallet
+    /// whose funding transfer shows up in the bank's export, and whose own
+    /// export lists the same-day refund for the same amount).
+    #[serde(default)]
+    pub own_statement_only: Vec<String>,
 }
 
 /// A generic, user-configurable CSV parser. Declared in `[[import.custom_parser]]`
@@ -195,7 +262,13 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     inner(&p, &n)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `PartialEq` is load-bearing, not derived for convenience: `GleanStore`'s
+/// per-rule config operations address a rule by its *content* (a position in a
+/// list that shifted under a concurrent edit would silently hit the wrong
+/// rule), so deep equality is what "this rule" means. Compared verbatim —
+/// `direction` is not case-normalised here, because the GUI round-trips the
+/// rule it read and normalising would change what counts as identical.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CategorizationRule {
     /// Match if payee (case-insensitive) contains this substring.
     pub payee_contains: Option<String>,
@@ -220,9 +293,72 @@ pub struct CurrencyConfig {
 
 fn default_currency_base() -> String { "USD".to_string() }
 
+/// The only commodity the engine can actually record. The journal parser
+/// hard-codes `currency: "USD"` on every posting and strips only `$` and `,`
+/// from an amount, and `add_transaction` writes `$` regardless of this
+/// setting — so any other base is a promise the rest of glean cannot keep.
+pub const SUPPORTED_CURRENCY_BASE: &str = "USD";
+
+impl CurrencyConfig {
+    /// Reject a base currency glean cannot honour.
+    ///
+    /// Report `A:A-STORE-3`: `[currency] base` was a documented setting that
+    /// nothing read, so `base = "EUR"` loaded happily and then exported rows
+    /// claiming a currency the journal never recorded. Until the parser
+    /// carries a commodity, refusing at load is the honest answer — the user
+    /// learns immediately, instead of from a wrong export months later.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        use crate::error::GleanError;
+        if self.base != SUPPORTED_CURRENCY_BASE {
+            return Err(GleanError::ConfigError(format!(
+                "[currency] base = {:?} is not supported: glean records every amount in \
+                 {SUPPORTED_CURRENCY_BASE} (the journal parser does not yet carry a commodity). \
+                 Remove the setting or set base = \"{SUPPORTED_CURRENCY_BASE}\".",
+                self.base
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for CurrencyConfig {
     fn default() -> Self {
         Self { base: "USD".to_string(), known: vec![] }
+    }
+}
+
+/// The cap on `[void] window_days` / `--window`: both `validate_loaded_config`
+/// (`store.rs`) and the CLI's clap arg (`glean-cli/src/main.rs`) enforce this
+/// same value, so it lives here once rather than as two hand-kept literals.
+pub const VOID_WINDOW_MAX_DAYS: u32 = 31;
+
+/// `[void]` — which side of a duplicate pair is kept, and how wide a net
+/// duplicate detection casts. Spec §4.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoidConfig {
+    /// Institution accounts, most-trusted first. The side of a pair booked
+    /// from the account that appears first is KEPT; the other is voided.
+    /// Unlisted accounts rank below every listed one.
+    #[serde(default)]
+    pub keep_precedence: Vec<String>,
+    /// Max days between the two sides of a candidate pair, inclusive. `0`
+    /// means same day only. Card issuers post a payment 2-3 days after the
+    /// bank debits it, so the default of 1 misses real payoff pairs — this
+    /// is a review-load decision the user makes per ledger. Capped at
+    /// `VOID_WINDOW_MAX_DAYS` by `validate_loaded_config` (`store.rs`).
+    #[serde(default = "default_window_days")]
+    pub window_days: u32,
+}
+
+fn default_window_days() -> u32 { 1 }
+
+/// `derive(Default)` would give `window_days: 0` (same-day only), silently
+/// narrowing detection for anyone constructing `VoidConfig::default()`
+/// outside a TOML load, where `#[serde(default = "default_window_days")]`
+/// does not apply. Hand-written so both paths agree on `1`.
+impl Default for VoidConfig {
+    fn default() -> Self {
+        Self { keep_precedence: Vec::new(), window_days: default_window_days() }
     }
 }
 
@@ -248,7 +384,10 @@ pub struct Envelope {
 /// `kind` is one of:
 /// - `"target_balance"`   — reach `amount` available
 /// - `"target_by_date"`   — reach `amount` available by `target_date`
-/// - `"monthly_funding"`  — fund `amount` every month (reminder-style)
+/// - `"monthly_refill"`   — fund `amount` every month (reminder-style).
+///   `"monthly_funding"` is accepted as an equivalent alias on input; the
+///   engine always reports the canonical `"monthly_refill"` label back out
+///   (`EnvelopeGoalStatus::kind`, `GoalProgress::goal_type`) — `C:C-13`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EnvelopeGoal {
     pub kind: String,
@@ -414,7 +553,9 @@ use std::str::FromStr;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GleanConfig {
+    #[serde(default)]
     pub tithing: TithingConfig,
+    #[serde(default)]
     pub sync: SyncConfig,
     pub ui: Option<UiConfig>,
     #[serde(default)]
@@ -423,6 +564,8 @@ pub struct GleanConfig {
     pub rules: Vec<CategorizationRule>,
     #[serde(default)]
     pub currency: CurrencyConfig,
+    #[serde(default)]
+    pub void: VoidConfig,
     /// `[[envelope]]` array-of-tables — envelope definitions.
     #[serde(default, rename = "envelope")]
     pub envelopes: Vec<Envelope>,
@@ -433,6 +576,200 @@ pub struct GleanConfig {
     /// (Phase 5a).
     #[serde(default, rename = "recurring")]
     pub recurring: Vec<RecurrenceRule>,
+    /// `[undo]` — how much disk the undo history may use.
+    #[serde(default)]
+    pub undo: UndoConfig,
+    /// `[paystub]` — where an imported paystub's lines are booked.
+    #[serde(default)]
+    pub paystub: PaystubConfig,
+    /// `[spread]` — defaults for the Spread out basis. Only defaults: what is
+    /// spread, and over how long, is a tag on the transaction itself.
+    #[serde(default)]
+    pub spread: SpreadConfig,
+    /// `[[view]]` — the household's own arrangements of the Dashboard. A view
+    /// holds no data, rules or calculations: only which cards, in what order,
+    /// with which settings.
+    #[serde(default, rename = "view")]
+    pub views: Vec<ViewConfig>,
+    /// `[buckets]` — which categories are needs, wants or come off the top.
+    #[serde(default)]
+    pub buckets: BucketsConfig,
+    /// `[safe_to_spend]` — the cushion and the everyday envelopes.
+    #[serde(default)]
+    pub safe_to_spend: SafeToSpendConfig,
+}
+
+/// One `[[view]]`: a saved arrangement of Dashboard cards.
+///
+/// ```toml
+/// [[view]]
+/// name = "Our month"
+/// cards = ["hero", "safe-to-spend", "pace", "flow"]
+/// settings = { "flow.range" = "12" }
+/// ```
+///
+/// Card ids are opaque here: the desktop app owns the card catalogue, and an
+/// id it does not know (written by a newer glean) is skipped, not refused, so
+/// a shared folder still opens everywhere. A view never carries a basis —
+/// that is the one global switch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ViewConfig {
+    pub name: String,
+    #[serde(default)]
+    pub cards: Vec<String>,
+    #[serde(default)]
+    pub settings: std::collections::BTreeMap<String, String>,
+}
+
+/// `[buckets]` — the Three buckets view's category → bucket mapping, by
+/// account tree (the longest match wins). A category in none of them counts
+/// as a want and is listed until it is placed; `off_top` (giving) is taken
+/// from take-home before the shares.
+///
+/// ```toml
+/// [buckets]
+/// needs   = ["expenses:housing", "expenses:food:groceries"]
+/// wants   = ["expenses:food:dining", "expenses:fun"]
+/// off_top = ["expenses:giving"]
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BucketsConfig {
+    #[serde(default)]
+    pub needs: Vec<String>,
+    #[serde(default)]
+    pub wants: Vec<String>,
+    #[serde(default = "default_off_top")]
+    pub off_top: Vec<String>,
+}
+
+fn default_off_top() -> Vec<String> { vec!["expenses:giving".to_string()] }
+
+impl Default for BucketsConfig {
+    fn default() -> Self {
+        Self { needs: Vec::new(), wants: Vec::new(), off_top: default_off_top() }
+    }
+}
+
+/// `[safe_to_spend]` — the cushion kept back (a string amount, like every
+/// amount in glean.toml; default `"0"`) and the envelopes whose money is
+/// everyday spending money. With `everyday` empty, every envelope without a
+/// goal that no recurring bill draws from counts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SafeToSpendConfig {
+    #[serde(default = "default_cushion")]
+    pub cushion: String,
+    #[serde(default)]
+    pub everyday: Vec<String>,
+}
+
+fn default_cushion() -> String { "0".to_string() }
+
+impl Default for SafeToSpendConfig {
+    fn default() -> Self { Self { cushion: default_cushion(), everyday: Vec::new() } }
+}
+
+/// `[spread]` — defaults the Spread out basis falls back on. Nothing here
+/// spreads an untagged transaction: a purchase is spread only when it
+/// carries `spread:` or `life:` (see `crate::analytics::basis`). These only
+/// fill in what a tag leaves out.
+///
+/// ```toml
+/// [spread]
+/// depreciation_account = "expenses:depreciation"  # where life: slices count
+/// default_life = "8y"     # a bare `life` tag
+/// default_spread = "12m"  # a bare `spread` tag
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpreadConfig {
+    #[serde(default = "default_depreciation_account")]
+    pub depreciation_account: String,
+    #[serde(default = "default_life")]
+    pub default_life: String,
+    #[serde(default = "default_spread")]
+    pub default_spread: String,
+    /// Test hook: read every flow through the basis engine even where the
+    /// plain income statement gives the same answer, so a test can prove
+    /// that it does. Never read from or written to glean.toml.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub force_engine: bool,
+}
+
+fn default_depreciation_account() -> String { "expenses:depreciation".to_string() }
+fn default_life() -> String { "8y".to_string() }
+fn default_spread() -> String { "12m".to_string() }
+
+impl Default for SpreadConfig {
+    fn default() -> Self {
+        Self {
+            depreciation_account: default_depreciation_account(),
+            default_life: default_life(),
+            default_spread: default_spread(),
+            force_engine: false,
+        }
+    }
+}
+
+/// `[paystub]` — how an imported paystub becomes one split transaction.
+/// Every field may be omitted except `deposit_account`, which a paystub
+/// import asks for by name when it is missing (glean cannot guess where the
+/// household's pay lands). See `docs/reference/paystubs.md`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaystubConfig {
+    /// Whose stubs these are: pay books to `income:salary:<person>`. Unset,
+    /// it books to `income:salary`.
+    #[serde(default)]
+    pub person: Option<String>,
+    /// Where net pay lands when the stub names no other bank.
+    #[serde(default)]
+    pub deposit_account: Option<String>,
+    /// Where a non-taxable reimbursement paid with the paycheck books (an
+    /// earnings line whose label ends in "Reimbursement", which Rippling pays
+    /// outside gross pay). No default: a stub that carries one asks for it.
+    #[serde(default)]
+    pub reimbursement_account: Option<String>,
+    /// How many days either side of the pay date the bank's deposit of the
+    /// net may sit and still be recognised as this stub's money.
+    #[serde(default = "default_paystub_window_days")]
+    pub match_window_days: u32,
+    /// Overrides, keyed by a line kind (`salary`, `tax-state`, `hsa`, …) or by
+    /// a label exactly as the stub prints it (`"Pet Insurance"`), → account.
+    #[serde(default)]
+    pub accounts: std::collections::BTreeMap<String, String>,
+    /// A bank name as the stub's "Distribution of Net Payment" prints it (any
+    /// part of it, case-insensitive) → the account that bank's share lands in.
+    #[serde(default)]
+    pub distribution: std::collections::BTreeMap<String, String>,
+}
+
+fn default_paystub_window_days() -> u32 { 3 }
+
+impl Default for PaystubConfig {
+    fn default() -> Self {
+        Self {
+            person: None,
+            deposit_account: None,
+            reimbursement_account: None,
+            match_window_days: default_paystub_window_days(),
+            accounts: Default::default(),
+            distribution: Default::default(),
+        }
+    }
+}
+
+/// `[undo]` — the undo history's storage budget. The history is bounded by
+/// storage, never by a count: oldest entries are dropped once the saved copies
+/// they need pass `budget_mb` MiB.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UndoConfig {
+    #[serde(default = "default_undo_budget_mb")]
+    pub budget_mb: u64,
+}
+
+fn default_undo_budget_mb() -> u64 { crate::undo::DEFAULT_BUDGET_MB }
+
+impl Default for UndoConfig {
+    fn default() -> Self { Self { budget_mb: default_undo_budget_mb() } }
 }
 
 /// Partial update to glean.toml. Only Some fields are written; None fields are left unchanged.
@@ -441,10 +778,13 @@ pub struct ConfigPatch {
     #[serde(default)] pub tithing_rate:             Option<f64>,
     #[serde(default)] pub tithing_base_accounts:    Option<Vec<String>>,
     #[serde(default)] pub tithing_exclude_accounts: Option<Vec<String>>,
+    #[serde(default)] pub tithing_paid_accounts:    Option<Vec<String>>,
     #[serde(default)] pub import_accounts:          Option<HashMap<String, String>>,
     #[serde(default)] pub rules:                    Option<Vec<CategorizationRule>>,
     #[serde(default)] pub currency_base:            Option<String>,
     #[serde(default)] pub currency_known:           Option<Vec<String>>,
+    #[serde(default)] pub void_keep_precedence:     Option<Vec<String>>,
+    #[serde(default)] pub void_window_days:         Option<u32>,
     #[serde(default)] pub envelopes:                Option<Vec<Envelope>>,
     #[serde(default)] pub envelope_allocations:     Option<HashMap<String, HashMap<String, String>>>,
     /// Replace the entire `[[import.custom_parser]]` array. Used by
@@ -453,4 +793,9 @@ pub struct ConfigPatch {
     /// Replace the entire `[[recurring]]` array. Used by
     /// `GleanStore::{add,update,delete}_recurrence` (Phase 5a).
     #[serde(default)] pub recurring:                Option<Vec<RecurrenceRule>>,
+    /// Replace the entire `[[view]]` array. Used by `GleanStore::save_view`
+    /// and `delete_view`.
+    #[serde(default)] pub views:                    Option<Vec<ViewConfig>>,
+    /// Replace `[buckets]`. Used by `GleanStore::set_bucket`.
+    #[serde(default)] pub buckets:                  Option<BucketsConfig>,
 }

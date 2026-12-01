@@ -1,0 +1,116 @@
+    EARNINGS STATEMENT
+
+
+         EXAMPLE ROBOTICS INC                                                                                                                                           ADVICE OF DEPOSIT
+         EXAMPLE ROBOTICS INC
+         (Legal Address)
+         1 Example Plaza                                                                                                                                                    PAY PERIOD:
+         Exampleton, ST 00000
+         Phone: 5550000000
+
+
+                                                                                                                      ECK                                              02/07/2026 - 02/20/2026
+
+
+         (Work address)
+         2 Sample Way
+         Sampleville, ST 00000
+
+                                                                                                                 A C H                                                               PAY DATE:
+                                                                                                                                                                                     02/27/2026
+
+
+
+                                                 T
+         Phone: 5550000000
+
+
+
+                                              N O                                                                                                                                   GROSS PAY:
+                                                                                                                                                                                     $4,001.50
+         PAID TO:
+         Jordan Q Sample
+
+
+                                        IS IS                                                                                                                                         NET PAY:
+
+
+
+                                     TH
+                                                                                                                                                                                     $2,056.01
+
+         100 Example Lane
+         Springfield, ST 00000
+         SSN: ...0000
+
+
+
+
+    TIME OFF                           USED (HOURS)       ACCRUED (HOURS)               BALANCE (HOURS)      DEDUCTIONS            CURRENT EMP.          CURRENT CO.      YTD EMP.          YTD CO.
+                                                                                                                                     DEDUCTION           CONTRIBUTION     DEDUCTION        CONTRIBUTION
+    Paid Sick and Safe Leave                  0.00                      2.67                    40.00        Vision Deductions            $0.00             $10.00        $0.00             $40.00
+
+    Voting Time                               0.00                         -                Unlimited        Medical Deductions          $40.00            $500.00      $160.00          $2,000.00
+
+    EARNINGS                               RATE          HOURS             CURRENT                 YTD       Roth 401K                  $400.00              $0.00    $1,600.00              $0.00
+    Salary                                 -             80.00           $4,000.00          $16,000.00
+                                                                                                             HSA                        $200.00              $0.00      $800.00              $0.00
+    Advance (Non-                          -                 -               $0.00               $0.00
+    taxable)                                                                                                 Long Term                    $0.00              $4.00        $0.00             $16.00
+    Life Deductions                        -                 -               $1.50               $6.00       Disability
+    (Imputed-Earning)                                                                                        Deductions
+
+                                                                                                             Voluntary Life              $12.00              $0.00       $48.00              $0.00
+    EMPLOYEE TAXES WITHHELD                                CURRENT                                 YTD       Deductions
+
+    Federal Income Tax                                         $500.00                       $2,000.00       After Tax 401K             $300.00              $0.00    $1,200.00              $0.00
+
+    Medicare Tax                                                $58.00                         $232.00       Legal Aid                    $8.00              $0.00       $32.00              $0.00
+                                                                                                             Deductions
+    Social Security                                            $248.00                         $992.00
+
+    Colorado State Tax                                         $160.00                         $640.00       ADVANCE DEDUCTIONS                       CURRENT                       YTD
+                                                                                                             Credits for Q1 2026 reconciliation         $0.01                        $0.00
+    Colorado Paid Family and Medical                            $18.00                          $72.00
+    Leave - Employee
+
+
+    ADDITIONAL PAYMENTS                                    CURRENT                                 YTD
+
+    Debits for Q4 2025 reconciliation                            $0.02                           $0.00
+
+
+
+    EMPLOYER TAXES                                         CURRENT                                 YTD
+
+    Employer Medicare Tax                                       $58.00                         $232.00
+
+    State Unemployment Insurance                                $75.00                         $300.00
+    Tax - CO
+
+
+
+    SUMMARY                                                                                                                   CURRENT                                                       YTD
+
+    Gross Pay                                                                                                                 $4,001.50                                                  $16,006.00
+
+    Imputed Pay                                                                                                                   $1.50                                                       $6.00
+
+    Advance deductions                                                                                                            $0.01                                                       $0.01
+
+    Tax Credit from Previous Corrections                                                                                          $0.02                                                       $0.02
+
+    Deductions                                                                                                                  $960.00                                                   $3,840.00
+
+    Taxes                                                                                                                       $984.00                                                   $3,936.00
+
+    Employer Taxes                                                                                                              $133.00                                                     $532.00
+
+    Net Pay                                                                                                                   $2,056.01                                                   $8,224.04
+
+    Acct# ...999 Trace: 000000000000000                                                                                       $2,056.01
+
+
+
+
+Paystub generated by                                                             PAYSTUB ID: 000000000000000000000000                                                www.rippling.com

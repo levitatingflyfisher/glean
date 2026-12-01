@@ -1,29 +1,20 @@
 import { useState } from 'react';
 import type { Period } from '../types';
+import { loadPeriod, monthPeriod, savePeriod, stepPeriod } from '../period';
 
+/**
+ * The one time control's state (App owns it): this month to start with, or
+ * whatever was chosen earlier in this session. `prev`/`next` step by the
+ * chosen unit — a month, a year, or a range's own length.
+ */
 export function usePeriod() {
-  const now   = new Date();
-  const [period, setPeriod] = useState<Period>({
-    year: now.getFullYear(), month: now.getMonth() + 1, scope: 'month',
+  const [period, setPeriodState] = useState<Period>(() => {
+    const now = new Date();
+    return loadPeriod() ?? monthPeriod(now.getFullYear(), now.getMonth() + 1);
   });
 
-  const prev = () => setPeriod(p => {
-    if (p.scope === 'year') return { ...p, year: p.year - 1 };
-    return p.month === 1
-      ? { ...p, year: p.year - 1, month: 12 }
-      : { ...p, month: p.month - 1 };
-  });
+  const setPeriod = (p: Period) => { savePeriod(p); setPeriodState(p); };
+  const step = (dir: -1 | 1) => setPeriodState(p => { const q = stepPeriod(p, dir); savePeriod(q); return q; });
 
-  const next = () => setPeriod(p => {
-    if (p.scope === 'year') return { ...p, year: p.year + 1 };
-    return p.month === 12
-      ? { ...p, year: p.year + 1, month: 1 }
-      : { ...p, month: p.month + 1 };
-  });
-
-  const toggleScope = () => setPeriod(p => ({
-    ...p, scope: p.scope === 'month' ? 'year' : 'month',
-  }));
-
-  return { period, prev, next, toggleScope };
+  return { period, setPeriod, prev: () => step(-1), next: () => step(1) };
 }

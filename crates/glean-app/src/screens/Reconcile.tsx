@@ -1,8 +1,9 @@
 import { useState, useEffect, type FormEvent } from 'react';
 import * as api from '../api';
 import Modal from '../components/Modal';
+import { clearDraft, getDraft, setTypedDraft } from '../drafts';
 import { todayLocalYMD } from '../helpers';
-import type { Period, ReconciliationEntry } from '../types';
+import type { Period, ReconcilePreview, ReconciliationEntry } from '../types';
 
 interface Props {
   period:    Period;
@@ -16,7 +17,7 @@ interface Props {
  *  figures without one blocking call for every account at mount time. */
 interface AccountRow {
   account:      string;
-  journal:      string;              // current journal balance
+  journal:      string;              // current journal balance, your side (owed is positive)
   last:         ReconciliationEntry | null;
   unreconciled: string;              // drift since last marker ($0 when never)
 }
@@ -45,7 +46,8 @@ export default function Reconcile({ reloadKey, reload, isMobile }: Props) {
         const built = await Promise.all(
           reconcilable.map(async ([account]) => {
             const [journal, last, unreconciled] = await Promise.all([
-              api.getAccountBalance(account, today).catch(() => '0'),
+              // Your side, as the modal and `glean reconcile` read it.
+              api.reconcilePreview(account, today, null).then(p => p.ledger).catch(() => '0'),
               api.lastReconciliation(account).catch(() => null),
               api.unreconciledSince(account).catch(() => '0'),
             ]);
@@ -64,10 +66,7 @@ export default function Reconcile({ reloadKey, reload, isMobile }: Props) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <h2 style={{ color: 'var(--text-dim)', fontSize: 12, textTransform: 'uppercase',
-                   letterSpacing: '.8px', margin: 0 }}>
-        Reconcile accounts
-      </h2>
+      <h1 className="t-screen">Reconcile accounts</h1>
 
       {error && <div className="error">{error}</div>}
 
@@ -80,8 +79,8 @@ export default function Reconcile({ reloadKey, reload, isMobile }: Props) {
           <thead>
             <tr>
               <th style={{ textAlign: 'left' }}>Account</th>
-              <th style={{ textAlign: 'right' }}>Journal balance</th>
-              <th style={{ textAlign: 'left' }}>Last reconciled</th>
+              <th style={{ textAlign: 'right' }}>Journal balance (have / owe)</th>
+              <th style={{ textAlign: 'left' }}>Last reconciled (have / owe)</th>
               <th style={{ textAlign: 'right' }}>Drift since</th>
               <th />
             </tr>
@@ -93,7 +92,7 @@ export default function Reconcile({ reloadKey, reload, isMobile }: Props) {
                 <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
                   {api.fmtUsd(row.journal)}
                 </td>
-                <td style={{ color: 'var(--text-dim)', fontSize: 13 }}>
+                <td style={{ color: 'var(--text-dim)', fontSize: '0.8667rem' }}>
                   {row.last
                     ? <><span>{row.last.date}</span> — <span>{api.fmtUsd(row.last.balance)}</span></>
                     : <em>never</em>}
@@ -137,33 +136,56 @@ interface ModalProps {
   onReconciled: () => void;
 }
 
+/** The two fields the user types here; the draft holds only what they changed. */
+type ReconcileFields = {
+  asOf:      string;
+  statement: string;
+};
+
 function ReconcileModal({ account, journalToday, onClose, onReconciled }: ModalProps) {
-  const [statement, setStatement] = useState('');
-  const [asOf, setAsOf]           = useState(todayLocalYMD);
-  const [journalAtDate, setJournalAtDate] = useState(journalToday);
+  // Escape now closes this modal (see components/Modal.tsx), so the statement
+  // figure someone read off a paper statement needs the same protection every
+  // other modal's typing has (WP-06 / a·F2). Keyed by account AND by today's
+  // date: a balance drafted yesterday is not a balance for today, and a
+  // balance for checking is not one for the credit card.
+  const [defaultAsOf] = useState(todayLocalYMD);
+  const draftKey = `reconcile:${account}:${defaultAsOf}`;
+  const draft    = getDraft<Partial<ReconcileFields>>(draftKey);
+
+  const [statement, setStatement] = useState(draft?.statement ?? '');
+  const [asOf, setAsOf]           = useState(draft?.asOf ?? defaultAsOf);
+  const [preview, setPreview]     = useState<ReconcilePreview | null>(null);
   const [error, setError]         = useState<string | null>(null);
 
-  // Refetch journal balance when the as-of date changes so the user can see
-  // whether the journal already matches the statement before committing.
+  useEffect(() => {
+    setTypedDraft<ReconcileFields>(
+      draftKey,
+      { asOf, statement },
+      { asOf: defaultAsOf, statement: '' },
+    );
+  }, [draftKey, defaultAsOf, asOf, statement]);
+
+  // The ledger on the as-of date and the typed figure, both read from your
+  // side by core (the same flip `glean reconcile --balance` uses), live as
+  // either changes.
   useEffect(() => {
     let cancelled = false;
-    api.getAccountBalance(account, asOf)
-      .then(b => { if (!cancelled) setJournalAtDate(b); })
-      .catch(() => { if (!cancelled) setJournalAtDate('0'); });
+    const typed = statement.trim();
+    api.reconcilePreview(account, asOf, typed === '' ? null : typed)
+      .then(p => { if (!cancelled) setPreview(p); })
+      .catch(() => { if (!cancelled) setPreview(null); });
     return () => { cancelled = true; };
-  }, [account, asOf]);
+  }, [account, asOf, statement]);
 
-  // Compare at cent granularity to avoid float subtraction drift (e.g.
-  // 0.1 + 0.2 !== 0.3). Round each value to integer cents and compare.
-  const statementCents = Math.round(parseFloat(statement) * 100);
-  const journalCents   = Math.round(parseFloat(journalAtDate) * 100);
-  const matches = Number.isFinite(statementCents) && Number.isFinite(journalCents)
-                && statementCents === journalCents;
+  const matches = preview?.matches ?? false;
+  const journalSide = preview?.ledger ?? journalToday;
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     try {
       await api.reconcileAccount(account, asOf, statement.trim());
+      // Marker written — the draft has done its job. A rejected write keeps it.
+      clearDraft(draftKey);
       onReconciled();
     } catch (err) {
       setError(String(err));
@@ -175,8 +197,9 @@ function ReconcileModal({ account, journalToday, onClose, onReconciled }: ModalP
       <form onSubmit={handleSubmit}>
         <h3 style={{ marginTop: 0 }}>Reconcile {account}</h3>
 
-        <div style={{ marginBottom: 10, fontSize: 13, color: 'var(--text-dim)' }}>
-          Journal balance as of {asOf}: <strong>{api.fmtUsd(journalAtDate)}</strong>
+        <div style={{ marginBottom: 10, fontSize: '0.8667rem', color: 'var(--text-dim)' }}>
+          Journal balance as of {asOf}: <strong>{api.fmtUsd(journalSide)}</strong>
+          {preview && <> — <span data-testid="reconcile-ledger-words">{preview.ledger_words}</span></>}
         </div>
 
         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 10 }}>
@@ -196,15 +219,20 @@ function ReconcileModal({ account, journalToday, onClose, onReconciled }: ModalP
             inputMode="decimal"
             value={statement}
             placeholder="1234.56"
+            aria-describedby="reconcile-hint"
             onChange={e => setStatement(e.target.value)}
             required
           />
+          <small className="t-caption" id="reconcile-hint" data-testid="reconcile-hint">
+            {preview?.statement_words
+              ?? 'Type it as the statement reads it: what you have, or what you owe. A card in credit is negative, e.g. -45.'}
+          </small>
         </label>
 
         {statement.trim() !== '' && (
           <div
             style={{
-              fontSize: 13, padding: 8, borderRadius: 4,
+              fontSize: '0.8667rem', padding: 8, borderRadius: 4,
               marginBottom: 10,
               background: matches ? 'var(--positive-bg, rgba(47,158,68,0.15))'
                                   : 'var(--negative-bg, rgba(224,49,49,0.15))',
@@ -214,7 +242,7 @@ function ReconcileModal({ account, journalToday, onClose, onReconciled }: ModalP
           >
             {matches
               ? 'Match — writing this marker is safe.'
-              : `Off by ${api.fmtUsd(((journalCents - statementCents) / 100).toFixed(2))}.`}
+              : preview?.difference != null ? `Off by ${api.fmtUsd(preview.difference)}.` : 'Not a number glean can read.'}
           </div>
         )}
 

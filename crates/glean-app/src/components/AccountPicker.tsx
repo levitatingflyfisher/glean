@@ -1,13 +1,23 @@
 import { useEffect, useMemo, useState } from 'react';
 import * as api from '../api';
+import { useBusy } from '../hooks/useBusy';
 
 interface Props {
   /** Currently selected account path (used to highlight and as initial search). */
   value:    string;
   /** Called with the full hledger path (e.g. `expenses:food:groceries`) on selection. */
   onChange: (path: string) => void;
-  /** Optional: when provided, renders a Cancel button that calls this callback. */
+  /** Optional: when provided, renders a Cancel button that calls this callback.
+   *  Escape inside the search box calls it too. */
   onCancel?: () => void;
+  /** The owner has a command in flight, so a pick made now would be refused
+   *  (WP-31d). Refusing it HERE, visibly, is the honest version: the picker
+   *  used to stay live, take the click, and have the write silently declined.
+   *  Cancel stays enabled — backing out of the form writes nothing. */
+  disabled?: boolean;
+  /** What the search box starts with; `value` by default. Pass '' to open on
+   *  the whole tree (with `value` still highlighted), so a pick needs no typing. */
+  initialQuery?: string;
 }
 
 // ── Tree node ─────────────────────────────────────────────────────────────────
@@ -102,7 +112,7 @@ function TreeRow({
     cursor:       node.isLeaf ? 'pointer' : (hasChildren ? 'pointer' : 'default'),
     color:        isSelected ? 'var(--teal)' : 'var(--text)',
     background:   isSelected ? 'var(--surface2)' : 'transparent',
-    fontSize:     13,
+    fontSize:     '0.8667rem',
   };
 
   function handleRowClick() {
@@ -128,7 +138,7 @@ function TreeRow({
         )}
         <span style={{ flex: 1 }}>{node.name}</span>
         {node.isLeaf && (
-          <span style={{ fontSize: 10, color: 'var(--text-dim)' }}>{node.fullPath}</span>
+          <span style={{ fontSize: '0.6667rem', color: 'var(--text-dim)' }}>{node.fullPath}</span>
         )}
       </div>
       {effectivelyOpen && node.children.map(child => (
@@ -146,12 +156,15 @@ function TreeRow({
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
-export default function AccountPicker({ value, onChange, onCancel }: Props) {
+export default function AccountPicker({ value, onChange, onCancel, disabled = false, initialQuery }: Props) {
   const [accounts, setAccounts] = useState<string[]>([]);
   const [loading,  setLoading]  = useState(true);
   const [error,    setError]    = useState<string | null>(null);
-  const [query,    setQuery]    = useState(value);
-  const [busy,     setBusy]     = useState(false);
+  const [query,    setQuery]    = useState(initialQuery ?? value);
+  // Declaring an account is a config write like any other, and the state flag
+  // this used to guard on is not read again until React re-renders — two clicks
+  // in one tick both got through it (WP-31d).
+  const [creating, run]         = useBusy();
 
   useEffect(() => {
     let cancelled = false;
@@ -161,6 +174,12 @@ export default function AccountPicker({ value, onChange, onCancel }: Props) {
       .catch(e    => { if (!cancelled) { setError(String(e)); setLoading(false); } });
     return () => { cancelled = true; };
   }, []);
+
+  // Every leaf pick goes through here, so one guard covers the whole tree.
+  function pick(path: string) {
+    if (disabled) return;
+    onChange(path);
+  }
 
   const tree       = useMemo(() => buildTree(accounts), [accounts]);
   const filtered   = useMemo(() => filterTree(tree, query.trim()), [tree, query]);
@@ -176,21 +195,20 @@ export default function AccountPicker({ value, onChange, onCancel }: Props) {
 
   async function handleCreate() {
     const name = query.trim();
-    if (!canCreate || busy) return;
-    setBusy(true);
-    try {
-      await api.declareAccount(name);
-      setAccounts(a => a.includes(name) ? a : [...a, name].sort());
-      onChange(name);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
+    if (!canCreate || disabled) return;
+    await run(async () => {
+      try {
+        await api.declareAccount(name);
+        setAccounts(a => a.includes(name) ? a : [...a, name].sort());
+        onChange(name);
+      } catch (e) {
+        setError(String(e));
+      }
+    });
   }
 
   if (loading) {
-    return <div className="loading" style={{ fontSize: 12 }}>Loading accounts…</div>;
+    return <div className="loading" style={{ fontSize: '0.8rem' }}>Loading accounts…</div>;
   }
 
   return (
@@ -211,11 +229,23 @@ export default function AccountPicker({ value, onChange, onCancel }: Props) {
           autoFocus
           placeholder="Search or type new account (e.g. expenses:food:groceries)"
           value={query}
+          disabled={disabled}
           onChange={e => setQuery(e.target.value)}
           onKeyDown={e => {
             // IMPORTANT: Enter must NOT create a new account — prevents typo-accounts.
-            // Escape cancels.
-            if (e.key === 'Escape' && onCancel) onCancel();
+            //
+            // Escape leaves the picker; it never erases what was typed there
+            // (WP-06 / a·F2 — a search phrase is typed work like any other).
+            // Where the parent owns the picker's visibility it closes it;
+            // where the picker is always on screen (a split row) we just drop
+            // focus, leaving the search text sitting in the box. Either way the
+            // press is marked handled, so a surrounding Modal stays open — and
+            // a second press, with the picker no longer focused, closes that.
+            if (e.key !== 'Escape') return;
+            if (onCancel) onCancel();
+            else          e.currentTarget.blur();
+            e.preventDefault();
+            e.stopPropagation();
           }}
           style={{
             flex:         1,
@@ -225,13 +255,13 @@ export default function AccountPicker({ value, onChange, onCancel }: Props) {
             padding:      '4px 8px',
             color:        'var(--text)',
             font:         'inherit',
-            fontSize:     13,
+            fontSize:     '0.8667rem',
           }}
         />
         {onCancel && (
           <button
             className="btn-secondary"
-            style={{ padding: '4px 10px', fontSize: 12 }}
+            style={{ padding: '4px 10px', fontSize: '0.8rem' }}
             onClick={onCancel}
             type="button"
           >
@@ -241,20 +271,23 @@ export default function AccountPicker({ value, onChange, onCancel }: Props) {
       </div>
 
       {error && (
-        <div className="error" style={{ fontSize: 12 }}>{error}</div>
+        <div className="error" style={{ fontSize: '0.8rem' }}>{error}</div>
       )}
 
       <div
+        aria-disabled={disabled || undefined}
         style={{
           maxHeight:  280,
           overflowY:  'auto',
           background: 'var(--surface)',
           borderRadius: 'var(--radius)',
           padding:    4,
+          opacity:       disabled ? 0.5 : undefined,
+          pointerEvents: disabled ? 'none' : undefined,
         }}
       >
         {filtered.length === 0 && !canCreate && (
-          <div style={{ color: 'var(--text-dim)', fontSize: 12, padding: 8 }}>
+          <div style={{ color: 'var(--text-dim)', fontSize: '0.8rem', padding: 8 }}>
             No matching accounts.
           </div>
         )}
@@ -265,7 +298,7 @@ export default function AccountPicker({ value, onChange, onCancel }: Props) {
             depth={0}
             expandAll={query.trim().length > 0}
             selected={value}
-            onPick={onChange}
+            onPick={pick}
           />
         ))}
       </div>
@@ -278,7 +311,7 @@ export default function AccountPicker({ value, onChange, onCancel }: Props) {
             gap:          8,
             padding:      '6px 8px',
             borderTop:    '1px solid var(--border)',
-            fontSize:     12,
+            fontSize:     '0.8rem',
           }}
         >
           <span style={{ color: 'var(--text-dim)', flex: 1 }}>
@@ -290,11 +323,11 @@ export default function AccountPicker({ value, onChange, onCancel }: Props) {
           <button
             className="btn-primary"
             onClick={handleCreate}
-            disabled={busy}
+            disabled={creating || disabled}
             type="button"
-            style={{ padding: '4px 12px', fontSize: 12 }}
+            style={{ padding: '4px 12px', fontSize: '0.8rem' }}
           >
-            {busy ? 'Creating…' : 'Create'}
+            {creating ? 'Creating…' : 'Create'}
           </button>
         </div>
       )}

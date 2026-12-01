@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import SplitModal from '../components/SplitModal';
+import { getDraft, resetDrafts } from '../drafts';
 import type { Transaction } from '../types';
 
 // Stub the Tauri bridge so `invoke` is never called for real.
@@ -51,6 +52,7 @@ function makeReviewedCategorizedTx(id: string, account: string, total: string): 
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetDrafts();
   mockApi.listAccounts.mockResolvedValue([
     'expenses:food:groceries',
     'expenses:household',
@@ -220,5 +222,116 @@ describe('SplitModal', () => {
     await waitFor(() => {
       expect(screen.getByText(/Split sum.*does not match/)).toBeInTheDocument();
     });
+  });
+  // ── WP-06 / a·F2: typed work survives leaving the modal ─────────────────
+  it('split_modal_restores_rows', async () => {
+    const onClose = vi.fn();
+    const tx = makeExpenseTx('tx-draft', '200.00');
+    const { unmount } = render(
+      <SplitModal tx={tx} onClose={onClose} onSplit={vi.fn()} />
+    );
+    await screen.findByRole('button', { name: /^Split$/ });
+
+    const amounts = screen.getAllByLabelText(/Amount for split/);
+    fireEvent.change(amounts[0], { target: { value: '120.00' } });
+    fireEvent.change(amounts[1], { target: { value: '80.00' } });
+
+    const searches = screen.getAllByPlaceholderText(/search or type new account/i);
+    fireEvent.change(searches[0], { target: { value: 'groceries' } });
+    await waitFor(() => screen.getByText('groceries'));
+    fireEvent.click(screen.getByText('groceries'));
+
+    // Escape closes the modal — and must not take the split with it.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalled();
+    unmount();
+
+    render(<SplitModal tx={tx} onClose={vi.fn()} onSplit={vi.fn()} />);
+    await screen.findByRole('button', { name: /^Split$/ });
+
+    const again = screen.getAllByLabelText(/Amount for split/);
+    expect(again[0]).toHaveValue(120);
+    expect(again[1]).toHaveValue(80);
+    // The account picked on row 1 came back too (the picker seeds its search
+    // box from the committed value).
+    expect(screen.getAllByPlaceholderText(/search or type new account/i)[0])
+      .toHaveValue('expenses:food:groceries');
+  });
+
+  it('keeps each transaction\'s draft separate', async () => {
+    const a = makeExpenseTx('tx-a', '200.00');
+    const b = makeExpenseTx('tx-b', '200.00');
+
+    const { unmount } = render(<SplitModal tx={a} onClose={vi.fn()} onSplit={vi.fn()} />);
+    await screen.findByRole('button', { name: /^Split$/ });
+    fireEvent.change(screen.getAllByLabelText(/Amount for split/)[0], { target: { value: '120.00' } });
+    unmount();
+
+    render(<SplitModal tx={b} onClose={vi.fn()} onSplit={vi.fn()} />);
+    await screen.findByRole('button', { name: /^Split$/ });
+    expect(screen.getAllByLabelText(/Amount for split/)[0]).toHaveValue(null);
+  });
+
+  it('escape_in_split_row_picker_cancels', async () => {
+    const onClose = vi.fn();
+    const tx = makeExpenseTx('tx-esc', '200.00');
+    render(<SplitModal tx={tx} onClose={onClose} onSplit={vi.fn()} />);
+    await screen.findByRole('button', { name: /^Split$/ });
+
+    const amounts = screen.getAllByLabelText(/Amount for split/);
+    fireEvent.change(amounts[0], { target: { value: '120.00' } });
+
+    const search = screen.getAllByPlaceholderText(/search or type new account/i)[0];
+    fireEvent.change(search, { target: { value: 'groc' } });
+
+    // Escape leaves the row's picker. It closes neither the split nor the
+    // search phrase: erasing what someone typed is the very thing a·F2 is
+    // about, so 'groc' is still sitting in the box.
+    fireEvent.keyDown(search, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(search).toHaveValue('groc');
+    expect(search).not.toHaveFocus();
+    expect(amounts[0]).toHaveValue(120);
+
+    // A second Escape — the picker no longer has focus, so it reaches the
+    // modal and closes it. The two compose instead of fighting.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('clears the draft after a successful split', async () => {
+    const tx = makeExpenseTx('tx-clear', '200.00');
+    const { unmount } = render(<SplitModal tx={tx} onClose={vi.fn()} onSplit={vi.fn()} />);
+    await screen.findByRole('button', { name: /^Split$/ });
+
+    const amounts = screen.getAllByLabelText(/Amount for split/);
+    fireEvent.change(amounts[0], { target: { value: '120.00' } });
+    fireEvent.change(amounts[1], { target: { value: '80.00' } });
+
+    const searches = screen.getAllByPlaceholderText(/search or type new account/i);
+    fireEvent.change(searches[0], { target: { value: 'groceries' } });
+    await waitFor(() => screen.getByText('groceries'));
+    fireEvent.click(screen.getByText('groceries'));
+    const search2 = screen.getAllByPlaceholderText(/search or type new account/i)[1];
+    fireEvent.change(search2, { target: { value: 'household' } });
+    await waitFor(() => screen.getByText('household'));
+    fireEvent.click(screen.getByText('household'));
+
+    const submit = screen.getByRole('button', { name: /^Split$/ });
+    await waitFor(() => expect(submit).not.toBeDisabled());
+    fireEvent.click(submit);
+    await waitFor(() => expect(mockApi.splitTransaction).toHaveBeenCalled());
+    unmount();
+
+    render(<SplitModal tx={tx} onClose={vi.fn()} onSplit={vi.fn()} />);
+    await screen.findByRole('button', { name: /^Split$/ });
+    expect(screen.getAllByLabelText(/Amount for split/)[0]).toHaveValue(null);
+  });
+  it('drafts nothing until a row is touched', async () => {
+    const tx = makeExpenseTx('tx-untouched', '200.00');
+    const { unmount } = render(<SplitModal tx={tx} onClose={vi.fn()} onSplit={vi.fn()} />);
+    await screen.findByRole('button', { name: /^Split$/ });
+    unmount();
+    expect(getDraft('split:tx-untouched')).toBeUndefined();
   });
 });

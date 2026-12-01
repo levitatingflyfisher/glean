@@ -66,7 +66,7 @@ const REPORTS_JOURNAL: &str = "\
 
 2026-03-02 * Freelance gig
     assets:checking  $1000.00
-    income:freelance -$1000.00
+    income:freelance  -$1000.00
 
 2026-03-03 * 401k contribution (non-budgeted expense sink)
     expenses:retirement:401k  $500.00
@@ -166,9 +166,9 @@ fn spending_depth_1_groups_everything_under_expenses() {
     let (_d, store) = fixture_store();
     let rows = store.spending_by_category(&months(), 1).unwrap();
     // Expect one row per month (at depth 1 every expense rolls up to "expenses").
-    // Depth 1 INCLUDES expenses:uncategorized and non-budgeted accounts — it's a
-    // raw top-level roll-up. Consumers who want a budget-oriented view use
-    // income_vs_expense_monthly.
+    // Depth 1 includes expenses:uncategorized but NOT non-budgeted accounts —
+    // since `C:C-03` this report honours `glean-is-budgeted` exactly as
+    // income_vs_expense_monthly and Five Numbers do.
     let jan: Vec<_> = rows.iter().filter(|r| r.month == "2026-01").collect();
     assert_eq!(jan.len(), 1);
     assert_eq!(jan[0].category, "expenses");
@@ -180,8 +180,10 @@ fn spending_depth_1_groups_everything_under_expenses() {
 
     let mar: Vec<_> = rows.iter().filter(|r| r.month == "2026-03").collect();
     assert_eq!(mar.len(), 1);
-    // 500 (401k, non-budgeted but STILL expenses:*) + 250 groceries + 60 gas = 810
-    assert_eq!(mar[0].amount, dec!(810.00));
+    // 250 groceries + 60 gas = 310. The $500 401k posting is non-budgeted and
+    // is excluded — before `C:C-03` this row read $810.00 while the expense bar
+    // beside it on the same screen read $310.00.
+    assert_eq!(mar[0].amount, dec!(310.00));
 }
 
 #[test]
@@ -199,7 +201,9 @@ fn spending_depth_2_splits_food_from_transportation() {
     assert_eq!(jan.get("expenses:transportation"), Some(&dec!(50.00)));
     assert_eq!(jan.get("expenses:uncategorized"), None);
 
-    // March: food $250, transportation $60, retirement $500.
+    // March: food $250, transportation $60. The $500 in `expenses:retirement:401k`
+    // is flagged non-budgeted, so since `C:C-03` it is absent from this report
+    // rather than showing up as a $500 category the expense bar never counted.
     let mar: std::collections::HashMap<String, _> = rows
         .iter()
         .filter(|r| r.month == "2026-03")
@@ -207,7 +211,7 @@ fn spending_depth_2_splits_food_from_transportation() {
         .collect();
     assert_eq!(mar.get("expenses:food"), Some(&dec!(250.00)));
     assert_eq!(mar.get("expenses:transportation"), Some(&dec!(60.00)));
-    assert_eq!(mar.get("expenses:retirement"), Some(&dec!(500.00)));
+    assert_eq!(mar.get("expenses:retirement"), None);
 }
 
 #[test]
@@ -500,15 +504,15 @@ fn default_report_months_adjacent_no_gaps() {
     }
 }
 
-// ─── multi-currency stub ───────────────────────────────────────────────
+// ─── multi-currency guard ──────────────────────────────────────────────
 
-// Multi-currency is a Phase 3d stub. All three reports should return a
-// ValidationError when `has_mixed_currencies()` reports true. Today that method
-// is a stub that always returns false, so we can only exercise the happy path —
-// but we still pin the error type for when multi-currency lands. The test
-// below would be upgraded once `has_mixed_currencies` can be driven true from
-// a journal fixture. For now, we sanity-check that the current single-currency
-// fixture never hits that branch.
+// All three reports return a ValidationError when `has_mixed_currencies()`
+// reports true. That method used to be `-> bool { false }` (report
+// `A:A-STORE-3`), which made the guard unreachable; it now counts distinct
+// commodities in the cache. No journal fixture can yet drive it true — the
+// parser hard-codes `"USD"` on every posting — so the guard is pinned at the
+// query level in `test_db.rs` (`a_store_3_has_multiple_currencies_*`), and
+// this test checks the single-currency fixture never hits that branch.
 #[test]
 fn reports_do_not_error_on_single_currency_journal() {
     let (_d, store) = fixture_store();
@@ -525,4 +529,200 @@ fn spending_depth_zero_is_validation_error() {
     let (_d, store) = fixture_store();
     let err = store.spending_by_category(&months(), 0).unwrap_err();
     assert!(matches!(err, GleanError::ValidationError(_)));
+}
+
+// ── C-12: an unpadded month key silently emptied two of the three reports ──
+
+/// `parse_month_key` deliberately accepts the unpadded `"2026-3"`, so the date
+/// window was computed correctly — and then every bucket key, which SQLite
+/// zero-pads via `substr(t.date, 1, 7)`, failed to match the caller's string.
+/// A March with $4,970.00 of income reported none, while `net_worth_trend` for
+/// the *same* key was right (it buckets by a parsed tuple). Report `C:C-12`.
+#[test]
+fn c_12_unpadded_month_key_still_reports_spending() {
+    let (_d, store) = fixture_store();
+    let padded   = store.spending_by_category(&["2026-03".to_string()], 2).unwrap();
+    let unpadded = store.spending_by_category(&["2026-3".to_string()], 2).unwrap();
+    assert!(!padded.is_empty(), "sanity: the padded key reports March");
+    assert_eq!(
+        unpadded, padded,
+        "an unpadded month key must report the same rows as the padded one"
+    );
+    let food = unpadded
+        .iter()
+        .find(|r| r.category == "expenses:food")
+        .expect("March has $250.00 of groceries");
+    assert_eq!(food.amount, dec!(250.00));
+    assert_eq!(food.month, "2026-03", "the row is keyed by the normalised month");
+}
+
+#[test]
+fn c_12_unpadded_month_key_still_reports_income() {
+    let (_d, store) = fixture_store();
+    let rows = store.income_vs_expense(&["2026-3".to_string()]).unwrap();
+    assert_eq!(rows.len(), 1);
+    // March: 4000 payroll + 1000 freelance - 30 refund = 4970.
+    assert_eq!(rows[0].income, dec!(4970.00), "a month with $4,970 of income must report it");
+    assert_eq!(rows[0].month, "2026-03", "the row is keyed by the normalised month");
+}
+
+#[test]
+fn c_12_unpadded_month_key_normalises_net_worth_rows_too() {
+    let (_d, store) = fixture_store();
+    let padded   = store.net_worth_trend(&["2026-01".to_string()]).unwrap();
+    let unpadded = store.net_worth_trend(&["2026-1".to_string()]).unwrap();
+    assert_eq!(
+        unpadded, padded,
+        "all three reports key their rows the same way, so a caller can join them"
+    );
+}
+
+// ── C-03: the spending chart ignored `is_budgeted`, the expense bar honoured it ──
+
+/// `Insights.tsx` awaits `spendingByCategory(ms, depth)` and `incomeVsExpense(ms)`
+/// in one `Promise.all` over the same month list and renders both. Only the
+/// second joined `accounts` and honoured `COALESCE(a.is_budgeted, 1) = 1`, so the
+/// two disagreed by exactly the non-budgeted total — a gap on one screen with
+/// nothing on it to explain the difference. Report `C:C-03`
+/// (per standing-decisions A3: all expense surfaces honour the flag).
+///
+/// The fixture is the report's repro: `expenses:retirement` is flagged
+/// non-budgeted and takes $250; its child `expenses:retirement:401k` is not
+/// flagged and takes $40. The flag is exact-name, not subtree (`C:C-18`), so the
+/// child still counts — this test pins that too.
+#[test]
+fn c_03_spending_chart_honours_is_budgeted_like_the_expense_bar() {
+    const JOURNAL: &str = "\
+2026-01-01 * Payroll
+    assets:checking  $1000.00
+    income:salary   -$1000.00
+
+2026-01-15 * Retirement transfer (non-budgeted parent)
+    expenses:retirement  $250.00
+    assets:checking     -$250.00
+
+2026-01-16 * 401k contribution (child account, not flagged)
+    expenses:retirement:401k  $40.00
+    assets:checking          -$40.00
+";
+    const ACCTS: &str = "account assets:checking
+account income:salary
+
+account expenses:retirement
+    ; glean-is-budgeted: false
+";
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), TOML).unwrap();
+    fs::write(dir.path().join("accounts.journal"), ACCTS).unwrap();
+    fs::write(dir.path().join("2026.journal"), JOURNAL).unwrap();
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+
+    let ms = vec!["2026-01".to_string()];
+    let spending = store.spending_by_category(&ms, 2).unwrap();
+    let flow     = store.income_vs_expense(&ms).unwrap();
+
+    let spend_total: rust_decimal::Decimal = spending.iter().map(|r| r.amount).sum();
+    assert_eq!(
+        spend_total, flow[0].expense,
+        "one screen, one month: the spending chart and the expense bar must agree"
+    );
+    assert_eq!(spend_total, dec!(40.00), "the non-budgeted $250.00 is excluded");
+    assert_eq!(spending.len(), 1);
+    assert_eq!(spending[0].category, "expenses:retirement");
+    assert_eq!(
+        spending[0].amount, dec!(40.00),
+        "the unflagged child still counts — the flag is exact-name, not subtree"
+    );
+}
+
+// ── A-DB-4b: net_worth_monthly ignored a bare `assets` / `liabilities` account ──
+
+/// `A:A-DB-4` closed this in `db/queries.rs::net_worth_balances` (the Five
+/// Numbers path). `net_worth_monthly` — the Insights net-worth trend — carried
+/// the identical gap in two places: its SQL matched `LIKE 'assets:%' OR LIKE
+/// 'liabilities:%'`, and its Rust fold then classified rows with
+/// `account.starts_with("assets:")`. A top-level account with no colon, the
+/// shape an opening-balance entry most often takes, matched neither, so the two
+/// surfaces disagreed about the same journal and the same month.
+#[test]
+fn a_db_4b_net_worth_trend_counts_a_bare_assets_or_liabilities_account() {
+    const JOURNAL: &str = "\
+2026-01-01 * Opening Balances
+    assets                      $5000.00
+    liabilities                 -$300.00
+    equity:opening-balances    -$4700.00
+";
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), TOML).unwrap();
+    fs::write(dir.path().join("accounts.journal"), ACCOUNTS).unwrap();
+    fs::write(dir.path().join("2026.journal"), JOURNAL).unwrap();
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+
+    let rows = store.net_worth_trend(&["2026-01".to_string()]).unwrap();
+    let five = store.five_numbers(2026, 1).unwrap();
+    assert_eq!(
+        rows[0].net_worth, five.net_worth,
+        "the Insights net-worth trend and the Five Numbers net worth must agree"
+    );
+    // assets $5000 + liabilities -$300 = $4700; equity is not a balance-sheet
+    // account glean tracks for net worth.
+    assert_eq!(rows[0].assets, dec!(5000.00));
+    assert_eq!(rows[0].liabilities, dec!(300.00), "reported as a magnitude");
+    assert_eq!(rows[0].net_worth, dec!(4700.00));
+}
+
+/// The widened predicate must not start matching a look-alike — the same guard
+/// `A:A-DB-4` pinned for `net_worth_balances`.
+#[test]
+fn a_db_4b_net_worth_trend_does_not_match_a_look_alike_account() {
+    const JOURNAL: &str = "\
+2026-01-01 * Opening Balances
+    assets:checking             $1000.00
+    assetsX                      $1000.00
+    equity:opening-balances    -$2000.00  ; made-up amount
+";
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), TOML).unwrap();
+    fs::write(dir.path().join("accounts.journal"), ACCOUNTS).unwrap();
+    fs::write(dir.path().join("2026.journal"), JOURNAL).unwrap();
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+
+    let rows = store.net_worth_trend(&["2026-01".to_string()]).unwrap();
+    assert_eq!(rows[0].assets, dec!(1000.00), "`assetsX` is a different account");
+    assert_eq!(rows[0].net_worth, store.five_numbers(2026, 1).unwrap().net_worth);
+}
+
+// ── A-MONEY-2 (≡ C-15): the same negated zero in the two report surfaces ────
+
+/// `income_vs_expense_monthly`'s `-income_raw` and `net_worth_monthly`'s
+/// `-liabilities_signed` share the defect `A:A-MONEY-2` names in Five Numbers:
+/// `rust_decimal`'s `Neg` flips the sign flag unconditionally, so a month with
+/// no income — or a journal with no liabilities — serialised `"-0"` to the
+/// Insights charts. A consumer doing exact decimal comparison sees a value that
+/// is neither `0` nor `"0"`. Normalised at the call site only, per
+/// standing-decisions A6.
+#[test]
+fn a_money_2_report_rows_carry_no_negative_zero() {
+    const JOURNAL: &str = "\
+2026-01-05 * Groceries
+    expenses:food:groceries     $100.00
+    assets:checking            -$100.00
+";
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), TOML).unwrap();
+    fs::write(dir.path().join("accounts.journal"), ACCOUNTS).unwrap();
+    fs::write(dir.path().join("2026.journal"), JOURNAL).unwrap();
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    let ms = vec!["2026-01".to_string()];
+
+    let flow = &store.income_vs_expense(&ms).unwrap()[0];
+    assert!(!flow.income.is_sign_negative(), "a month with no income must not report -0");
+    assert_eq!(flow.income.to_string(), "0");
+    assert_eq!(flow.expense, dec!(100.00));
+    assert_eq!(flow.net, dec!(-100.00), "the derived figure was already right");
+
+    let nw = &store.net_worth_trend(&ms).unwrap()[0];
+    assert!(!nw.liabilities.is_sign_negative(), "no liabilities must not report -0");
+    assert_eq!(nw.liabilities.to_string(), "0");
+    assert_eq!(nw.net_worth, dec!(-100.00));
 }

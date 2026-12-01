@@ -20,7 +20,7 @@ item-match suggestions from the order-history sidecar.
 ## Categorize in bulk
 
 To move many transactions to one category at once, match them the same way search
-does (payee / account / amount / tag, case-insensitive substring) and recategorize
+does (payee / note / account / amount / tag, case-insensitive substring) and recategorize
 the matches. Categorizing also marks them reviewed:
 
 ```bash
@@ -51,7 +51,9 @@ direction      = "outflow"        # optional inflow/outflow filter
 
 Rules apply during import, before the duplicate check. A payee can have multiple
 rules with different accounts; the `direction` filter disambiguates when a payee
-string could match both a charge and a refund.
+string could match both a charge and a refund. `inflow` means money came in (a
+paycheck, or a card refund booked as a negative expense), `outflow` money went
+out — read from the sign of the category leg.
 
 ## Split a transaction across categories
 
@@ -94,7 +96,8 @@ Groceries = "700.00"
 ```
 
 Goal kinds: `target_balance` (reach an amount available), `target_by_date` (reach
-it by a `target_date`), and `monthly_funding` (fund an amount every month).
+it by a `target_date`), and `monthly_refill` (fund an amount every month; the
+older spelling `monthly_funding` is accepted as an alias).
 
 The desktop app's Budget screen shows each envelope's allocated/spent/available,
 a spending sparkline, **To Be Budgeted** (how much income is still unallocated:

@@ -1,0 +1,8 @@
+JPMorgan Chase Bank, N.A.
+
+CHECKING SUMMARY   Chase Total Checking
+
+TRANSACTION DETAIL
+
+DATE       DESCRIPTION                                       AMOUNT        BALANCE
+12/28      DECEMBER CHARGE                                     -47.83      4,452.17

@@ -99,6 +99,12 @@ comment; an `account …` line is a directive (handled elsewhere). An indented
 `;`-line is Glean metadata (§5.2); an indented non-comment line is a posting. A
 non-indented non-comment line opens a new transaction (closing any open one).
 
+A posting's account ends where hledger's does: at the first run of two or more
+whitespace characters, or the end of the line. If that span contains whitespace
+or `;` — i.e. hledger would read a longer account name than Glean's
+whitespace-split first token — `parse` fails with a `ParseError` naming the file
+and line, rather than reading an amount hledger does not see.
+
 ### 4.2 The elided fill (Balance by construction)
 A posting line with an account but **no** amount marks the *elided* account. At
 transaction close (`build`), let `b = Σ_{p present} amount(p)`. The elided posting
@@ -159,7 +165,9 @@ Glean stores state hledger has no field for as `; glean-<key>: <value>` comments
 which plain hledger treats as inert comments. Keys (`parser::metadata`): `id`,
 `reviewed`, `reviewed-by`, `transfer-pair`, `reimbursement-of`, `import-source`,
 `import-file`, `import-line`, `import-batch`, `auto-categorized`, `notes`, and the
-account-level `is-budgeted`, `is-trackable`, `owner`. A journal with Glean
+account-level `is-budgeted`, `is-trackable`, `owner`, `kind`
+(`investment | property | history`; `history` — or the name `equity:history` —
+makes As paid read the account's legs as on-budget cash). A journal with Glean
 metadata **remains a valid hledger journal** — the metadata is additive and
 comment-encoded. (Preservation of hledger-validity is intended, not
 machine-checked here.)

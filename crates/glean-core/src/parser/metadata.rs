@@ -16,6 +16,9 @@ pub enum GleanMeta {
     IsBudgeted(bool),
     IsTrackable(bool),
     Owner(String),
+    /// `glean-kind: investment|property` on an asset account, or `history`
+    /// on the stand-in for an unknown paying account (any account).
+    Kind(crate::models::account::AssetKind),
 }
 
 /// Parse a single `; glean-key: value` comment line.
@@ -40,6 +43,7 @@ pub fn parse_glean_comment(line: &str) -> Option<GleanMeta> {
         "is-budgeted"       => GleanMeta::IsBudgeted(value == "true"),
         "is-trackable"      => GleanMeta::IsTrackable(value == "true"),
         "owner"             => GleanMeta::Owner(value.to_string()),
+        "kind"              => GleanMeta::Kind(crate::models::account::AssetKind::parse(value)?),
         _                   => return None,
     })
 }

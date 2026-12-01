@@ -1,5 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import * as api from '../api';
+import { clearDraft, getDraft, setDraft } from '../drafts';
+import { useBusy } from '../hooks/useBusy';
 import { asNum } from '../helpers';
 import AccountPicker from './AccountPicker';
 import Modal from './Modal';
@@ -46,12 +48,32 @@ export default function SplitModal({ tx, onClose, onSplit }: Props) {
     return Math.abs(asNum(offset.amount));
   }, [offset]);
 
-  const [rows, setRows] = useState<SplitRow[]>([
+  // A split is the most laborious thing this app asks anyone to type, so it is
+  // drafted per transaction (WP-06 / a·F2): close the modal by any route and
+  // reopening on the SAME transaction brings the rows back, while a different
+  // transaction starts clean.
+  const draftKey = `split:${tx.id}`;
+
+  const [rows, setRows] = useState<SplitRow[]>(() => getDraft<SplitRow[]>(draftKey) ?? [
     { account: '', amount: '', tags: [] },
     { account: '', amount: '', tags: [] },
   ]);
-  const [loading, setLoading] = useState(false);
+  // Splitting twice would replace the offset, then try to replace it again
+  // against a transaction that no longer has one (WP-31d).
+  const [busy,    run]        = useBusy();
   const [error,   setError]   = useState<string | null>(null);
+
+  useEffect(() => {
+    // The "Cannot split" branch below is not a form — nothing to draft. Nor is
+    // an untouched pair of empty rows: like every other form here, this one
+    // records only what the user actually did (added a row, typed an amount,
+    // picked an account).
+    if (!offset) return;
+    const typed = rows.length > 2
+      || rows.some(r => r.account.trim() !== '' || r.amount.trim() !== '' || r.tags.length > 0);
+    if (typed) setDraft<SplitRow[]>(draftKey, rows);
+    else       clearDraft(draftKey);
+  }, [draftKey, offset, rows]);
 
   const sum = rows.reduce((acc, r) => acc + asNum(r.amount), 0);
   // Round to 2 dp to match the Decimal rounding the store performs. A sum
@@ -61,7 +83,7 @@ export default function SplitModal({ tx, onClose, onSplit }: Props) {
   const remainder   = +(targetAbs - sum).toFixed(2);
   const isBalanced  = targetAbs > 0 && remainder === 0;
   const hasAccounts = rows.every(r => r.account.trim().length > 0);
-  const canSubmit   = isBalanced && hasAccounts && !loading;
+  const canSubmit   = isBalanced && hasAccounts && !busy;
 
   function updateRow(idx: number, patch: Partial<SplitRow>) {
     setRows(prev => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
@@ -87,15 +109,17 @@ export default function SplitModal({ tx, onClose, onSplit }: Props) {
       tags:    r.tags.filter(t => t.trim().length > 0),
     }));
 
-    setLoading(true);
     setError(null);
-    try {
-      await api.splitTransaction(tx.id, splits);
-      onSplit();
-    } catch (err) {
-      setError(String(err));
-      setLoading(false);
-    }
+    await run(async () => {
+      try {
+        await api.splitTransaction(tx.id, splits);
+        // Split — the draft has done its job. A rejected split keeps it.
+        clearDraft(draftKey);
+        onSplit();
+      } catch (err) {
+        setError(String(err));
+      }
+    });
   }
 
   if (!offset) {
@@ -124,7 +148,7 @@ export default function SplitModal({ tx, onClose, onSplit }: Props) {
   return (
     <Modal onClose={onClose} className="split-modal">
       <h2>Split <em>{tx.payee}</em></h2>
-        <div style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 12 }}>
+        <div style={{ fontSize: '0.8rem', color: 'var(--text-dim)', marginBottom: 12 }}>
           {tx.date} · total{' '}
           <strong>{api.fmtUsd(targetAbs.toFixed(2))}</strong>
           {' '}({isIncome ? 'income' : 'expense'})
@@ -155,7 +179,7 @@ export default function SplitModal({ tx, onClose, onSplit }: Props) {
                 onClick={() => removeRow(idx)}
                 disabled={rows.length <= 2}
                 className="btn-secondary"
-                style={{ fontSize: 12, padding: '4px 10px' }}
+                style={{ fontSize: '0.8rem', padding: '4px 10px' }}
               >
                 -
               </button>
@@ -166,7 +190,7 @@ export default function SplitModal({ tx, onClose, onSplit }: Props) {
             type="button"
             onClick={addRow}
             className="btn-secondary"
-            style={{ fontSize: 12, marginTop: 4 }}
+            style={{ fontSize: '0.8rem', marginTop: 4 }}
           >
             + Add row
           </button>
@@ -190,7 +214,7 @@ export default function SplitModal({ tx, onClose, onSplit }: Props) {
           </div>
 
           {error && (
-            <div className="error" style={{ fontSize: 13, padding: 8, marginTop: 8 }}>
+            <div className="error" style={{ fontSize: '0.8667rem', padding: 8, marginTop: 8 }}>
               {error}
             </div>
           )}
@@ -200,7 +224,7 @@ export default function SplitModal({ tx, onClose, onSplit }: Props) {
               type="button"
               className="btn-secondary"
               onClick={onClose}
-              disabled={loading}
+              disabled={busy}
             >
               Cancel
             </button>
@@ -209,7 +233,7 @@ export default function SplitModal({ tx, onClose, onSplit }: Props) {
               className="btn-primary"
               disabled={!canSubmit}
             >
-              {loading ? 'Splitting…' : 'Split'}
+              {busy ? 'Splitting…' : 'Split'}
             </button>
           </div>
         </form>

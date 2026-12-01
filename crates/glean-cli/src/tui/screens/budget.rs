@@ -90,7 +90,10 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         )),
     ]);
 
-    let rows: Vec<Row> = app.envelopes.iter().map(envelope_row).collect();
+    let mut rows: Vec<Row> = app.envelopes.iter().map(envelope_row).collect();
+    // Below the household's own: what pay withheld (taxes, a 401k), filled
+    // and spent by the paycheck itself — never overspent, never selected.
+    rows.extend(app.pay_envelopes.iter().map(pay_row));
 
     let widths = [
         Constraint::Min(22),
@@ -143,6 +146,16 @@ fn envelope_row(env: &EnvelopeStatus) -> Row<'_> {
             avail_text,
             Style::default().fg(avail_color).add_modifier(name_modifier),
         )),
+    ])
+}
+
+fn pay_row(env: &EnvelopeStatus) -> Row<'_> {
+    Row::new(vec![
+        Cell::from(Span::styled(format!("  {}", env.name), Style::default().fg(DIM))),
+        Cell::from(Span::styled(fmt_usd(env.allocated), Style::default().fg(DIM))),
+        Cell::from(Span::styled(fmt_usd(env.spent), Style::default().fg(DIM))),
+        Cell::from(Span::styled("—", Style::default().fg(DIM))),
+        Cell::from(Span::styled("self-filling", Style::default().fg(DIM))),
     ])
 }
 
@@ -207,6 +220,7 @@ mod tests {
             available,
             rollover: false,
             goal: None,
+            auto: false,
         }
     }
 

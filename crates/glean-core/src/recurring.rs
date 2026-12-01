@@ -31,6 +31,18 @@ pub struct UpcomingOccurrence {
     pub offset_account: String,
 }
 
+impl UpcomingOccurrence {
+    /// The occurrence from the household's side, as it will read once
+    /// materialized (`category +amount`, `offset_account −amount`): a bill
+    /// paid from checking or a card is money out, a paycheck money in.
+    pub fn household(&self) -> crate::household::HouseholdAmount {
+        crate::household::HouseholdAmount::of_legs(&[
+            (self.category.as_str(), self.amount),
+            (self.offset_account.as_str(), -self.amount),
+        ])
+    }
+}
+
 /// Enumerate every date `rule` fires in `[start_date, horizon']` where
 /// `horizon' = min(horizon, end_date.unwrap_or(horizon))`. Malformed rules
 /// (bad date, bad cadence) return an empty vec — callers that care should
@@ -44,7 +56,15 @@ pub fn next_occurrences(rule: &RecurrenceRule, horizon: NaiveDate) -> Vec<NaiveD
     let end = match rule.end_date.as_deref() {
         Some(s) => match NaiveDate::parse_from_str(s, "%Y-%m-%d") {
             Ok(d) => d.min(horizon),
-            Err(_) => horizon,
+            // Report `C:C-14`: this used to fall back to `horizon`, so a typo'd
+            // month such as "2026-13-01" — a rule `RecurrenceRule::validate`
+            // rejects outright — meant "no end" and the rule fired forever, and
+            // `materialize_recurrence` would have written those phantom
+            // occurrences into the journal. `glean.toml` is hand-edited (the
+            // recurring feature has no UI), so a typo here is the expected
+            // failure. Fail closed, exactly as the `start_date` branch above
+            // does: a rule whose dates do not parse produces nothing.
+            Err(_) => return Vec::new(),
         },
         None => horizon,
     };

@@ -1,0 +1,6 @@
+account assets:checking
+account assets:cash
+account liabilities:credit:amex
+account expenses:retirement:401k
+    ; glean-is-budgeted: false
+    ; glean-is-trackable: true

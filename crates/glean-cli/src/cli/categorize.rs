@@ -1,3 +1,4 @@
+use super::filter::Filter;
 use anyhow::{Context, Result};
 use glean_core::store::GleanStore;
 use std::path::Path;
@@ -5,8 +6,8 @@ use uuid::Uuid;
 
 /// `glean categorize <query> <account>` — recategorize the single category leg
 /// of every PENDING (`!`) transaction matching `query` to `account`, and mark
-/// them reviewed. Same match predicate as `search` (payee / account / amount /
-/// tag, case-insensitive substring).
+/// them reviewed. Same match predicate as `search` (payee / note / account /
+/// amount / tag, case-insensitive substring).
 ///
 /// Only pending transactions are touched, so this never clobbers a transaction
 /// you've already reviewed or categorized by hand. Splits (more than one
@@ -15,13 +16,13 @@ pub fn run(
     journal_dir: &Path,
     query: &str,
     account: &str,
-    year: Option<i32>,
-    month: Option<u32>,
+    filter: &Filter,
 ) -> Result<()> {
     let mut store = GleanStore::from_dir(journal_dir)
         .with_context(|| format!("Failed to open: {}", journal_dir.display()))?;
 
-    let all = store.export_transactions(year, month)?;
+    // The shared filter (docs § Filtering) narrows the set; QUERY then picks.
+    let all = store.transactions_in_scope(&filter.scope())?;
     let ids: Vec<Uuid> = all
         .iter()
         .filter(|tx| !tx.reviewed && tx.matches_query(query))

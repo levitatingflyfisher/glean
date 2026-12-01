@@ -1,0 +1,2 @@
+Amount (total),Note,Username,Datetime,ID,Type,Status,To,From,Funding Source,Destination,Amount (tip),Amount (tax),Amount (fee),Beginning Balance,Ending Balance,Statement Period Venmo Fees,Terminal Location,Year to Date Venmo Fees,Disclaimer
+"- $35.90",Garden soil,jdoe,2026-04-02T09:15:00,301,Payment,Complete,Pat Sample,John Doe,Venmo balance,,,,,100.00,57.90,,,0.00,

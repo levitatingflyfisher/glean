@@ -4,7 +4,7 @@ use crate::{
 };
 use std::{fs, path::Path};
 use super::CsvParser;
-use super::csv_common::{find_col, parse_csv_amount, parse_csv_date};
+use super::csv_common::{csv_rows_from_text, find_col, parse_csv_amount, parse_csv_date};
 
 pub struct FidelityParser;
 
@@ -15,18 +15,19 @@ impl CsvParser for FidelityParser {
         // Fidelity CMA exports include leading blank lines before the header.
         // Skip them so the csv reader sees a real header on line 1.
         let raw = fs::read_to_string(path)?;
+        let leading_blanks = raw.lines().take_while(|l| l.trim().is_empty()).count();
         let cleaned: String = raw
             .lines()
             .skip_while(|l| l.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n");
 
-        let mut rdr = csv::ReaderBuilder::new()
-            .has_headers(true)
-            .flexible(true)
-            .from_reader(cleaned.as_bytes());
+        // The blank lines were stripped before parsing, so hand their count to
+        // the row iterator: `glean-import-line` must point into the file the
+        // user has, not into our cleaned-up copy.
+        let mut rows = csv_rows_from_text(&cleaned, /*trim_headers*/ false, /*flexible*/ true, leading_blanks);
 
-        let headers = rdr.headers()
+        let headers = rows.headers()
             .map_err(|e| GleanError::CsvError(format!("{}: {}", file_str, e)))?
             .clone();
 
@@ -36,9 +37,10 @@ impl CsvParser for FidelityParser {
         let amount_col = find_col(&headers, "Amount ($)", &file_str)?;
 
         let mut records = Vec::new();
-        for (idx, result) in rdr.records().enumerate() {
-            let row = result.map_err(|e| GleanError::CsvError(e.to_string()))?;
-            let row_num    = idx + 2;
+        for csv_row in rows {
+            let csv_row = csv_row?;
+            let row = &csv_row.record;
+            let row_num    = csv_row.row_num;
             let date_str   = row.get(date_col).unwrap_or("").trim();
             let action     = row.get(action_col).unwrap_or("").trim();
             let symbol     = row.get(symbol_col).unwrap_or("").trim();
@@ -65,7 +67,7 @@ impl CsvParser for FidelityParser {
             //         Fidelity negative (cash out) → ImportRecord positive (outflow)
             let amount = -fidelity_amount;
 
-            records.push(ImportRecord { date, payee, amount, raw_row: row_num });
+            records.push(ImportRecord { date, payee, amount, raw_row: row_num, source_line: csv_row.line, notes: None });
         }
         Ok(records)
     }

@@ -16,7 +16,7 @@ impl PdfParser for FidelityPdfParser {
     ///
     /// Fidelity's convention is the inverse of ImportRecord, so we negate.
     fn parse_text(&self, text: &str) -> Result<Vec<ImportRecord>> {
-        parse_mmddyyyy_layout_text(text, /*negate_amount*/ true)
+        parse_mmddyyyy_layout_text(text, /*negate_amount*/ true, "fidelity-pdf")
     }
 }
 

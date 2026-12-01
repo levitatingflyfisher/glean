@@ -1,0 +1,8 @@
+[tithing]
+base_accounts = ["income:salary"]
+exclude_accounts = []
+rate = 0.10
+
+[sync]
+journal_dir = "."
+cache_path = ":memory:"

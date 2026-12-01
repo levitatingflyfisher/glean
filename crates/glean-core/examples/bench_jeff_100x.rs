@@ -26,16 +26,19 @@ fn make_dataset(num_txns: usize) -> (Vec<Account>, Vec<Transaction>) {
             name: "assets:checking".into(),
             flags: GleanAccountFlags { is_budgeted: true, is_trackable: true },
             owner: Some("family".into()),
+            kind: None,
         },
         Account {
             name: "liabilities:credit-card".into(),
             flags: GleanAccountFlags { is_budgeted: true, is_trackable: true },
             owner: None,
+            kind: None,
         },
         Account {
             name: "expenses:retirement:401k".into(),
             flags: GleanAccountFlags { is_budgeted: false, is_trackable: true },
             owner: None,
+            kind: None,
         },
     ];
     let cats = [
@@ -199,7 +202,7 @@ fn spending_by_year_before(conn: &Connection, year: i32) -> Vec<(String, Decimal
         }
     }
     let mut out: Vec<_> = map.into_iter().collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|b| std::cmp::Reverse(b.1));
     out
 }
 
@@ -235,11 +238,12 @@ fn main() {
     };
     let before_sync_5k_ms = before_sync_ms * (txns.len() as f64 / before_count as f64);
 
+    let tagged: Vec<(Transaction, Vec<String>)> = txns.iter().cloned().map(|t| (t, Vec::new())).collect();
     let after_file_path = tmp.path().join("after.db");
     let after_conn = Connection::open(&after_file_path).unwrap();
     initialize_schema(&after_conn).unwrap();
     let t = Instant::now();
-    sync_parsed_to_cache(&after_conn, &txns, &accounts).unwrap();
+    sync_parsed_to_cache(&after_conn, &tagged, &accounts).unwrap();
     let after_sync_file_ms = t.elapsed().as_secs_f64() * 1000.0;
 
     // 2) In-memory SQLite sync (5,000 postings)
@@ -252,7 +256,7 @@ fn main() {
     let mem_after = Connection::open_in_memory().unwrap();
     initialize_schema(&mem_after).unwrap();
     let t = Instant::now();
-    sync_parsed_to_cache(&mem_after, &txns, &accounts).unwrap();
+    sync_parsed_to_cache(&mem_after, &tagged, &accounts).unwrap();
     let after_sync_mem_ms = t.elapsed().as_secs_f64() * 1000.0;
 
     // 3) Rollup benchmark (5,000 postings, 100 iterations each)

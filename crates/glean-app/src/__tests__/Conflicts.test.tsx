@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import Conflicts from '../screens/Conflicts';
+import { renderWithUndo, entry } from './undoTestUtils';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
@@ -9,6 +10,10 @@ vi.mock('../api', () => ({
   resolveConflict:   vi.fn(),
   reloadStore:       vi.fn(),
   getPlatform:       vi.fn(),
+  undo:              vi.fn(),
+  redo:              vi.fn(),
+  undoStatus:        vi.fn(),
+  lastRecordedUndoId: vi.fn(),
 }));
 
 import * as api from '../api';
@@ -47,18 +52,35 @@ describe('Conflicts screen', () => {
     );
   });
 
-  it('calls resolveConflict with "original" when Keep Original is clicked', async () => {
+  it('calls resolveConflict with "original" when Keep original is clicked', async () => {
     mockApi.listConflictFiles.mockResolvedValue(FAKE_CONFLICTS);
-    mockApi.resolveConflict.mockResolvedValue(undefined);
-    mockApi.reloadStore.mockResolvedValue(undefined);
+    mockApi.resolveConflict.mockResolvedValue('/journal/.glean/conflicts/03-march.sync-conflict.journal.20260301-120000.archived');
+    mockApi.reloadStore.mockResolvedValue(false);
     render(<Conflicts period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
-    await waitFor(() => screen.getByText('Keep Original'));
+    await waitFor(() => screen.getByText('Keep original'));
 
-    fireEvent.click(screen.getByText('Keep Original'));
+    fireEvent.click(screen.getByText('Keep original'));
 
     await waitFor(() => expect(mockApi.resolveConflict).toHaveBeenCalledWith(
       FAKE_CONFLICTS[0].conflict_path,
       'original',
     ));
+  });
+
+  // WP-03: the losing copy is archived, never deleted, and the act is undoable.
+  it('says where the other copy went and offers Undo for the resolution', async () => {
+    mockApi.listConflictFiles.mockResolvedValue(FAKE_CONFLICTS);
+    mockApi.resolveConflict.mockResolvedValue('/journal/.glean/conflicts/03-march.sync-conflict.journal.20260301-120000.archived');
+    mockApi.reloadStore.mockResolvedValue(true);
+    const resolved = entry('c1', 'Kept the original 2026/03-march.journal');
+    mockApi.undoStatus.mockResolvedValue({ undo: resolved, redo: null });
+    mockApi.lastRecordedUndoId.mockResolvedValue(resolved.id);
+    mockApi.undo.mockResolvedValue({ ...resolved, undone: true });
+    renderWithUndo(<Conflicts period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    fireEvent.click(await screen.findByText('Keep original'));
+    const notice = await screen.findByTestId('conflict-notice');
+    expect(notice.textContent).toContain('archived at /journal/.glean/conflicts/');
+    fireEvent.click(await screen.findByRole('button', { name: /^undo$/i }));
+    await waitFor(() => expect(mockApi.undo).toHaveBeenCalledWith('c1'));
   });
 });

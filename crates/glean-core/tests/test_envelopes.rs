@@ -369,6 +369,7 @@ fn status_stub(name: &str, allocated: Decimal, spent: Decimal, available: Decima
         available,
         rollover:  true,
         goal:      None,
+            auto: false,
     }
 }
 
@@ -448,7 +449,8 @@ fn compute_goal_status_monthly_funding_progress() {
     let status = status_stub("Food", dec!(450), dec!(0), dec!(450));
     let today  = NaiveDate::from_ymd_opt(2026, 4, 18).unwrap();
     let g = compute_goal_status(&env, &status, today).unwrap();
-    assert_eq!(g.kind, "monthly_funding");
+    // `C:C-13`: both config spellings report the canonical label.
+    assert_eq!(g.kind, "monthly_refill");
     assert_eq!(g.progress, dec!(0.75));
     // Fully funded
     let full   = status_stub("Food", dec!(600), dec!(0), dec!(600));
@@ -506,4 +508,259 @@ fn envelope_with_no_goal_returns_none_goal_status() {
     let today  = NaiveDate::from_ymd_opt(2026, 4, 18).unwrap();
     assert!(compute_goal_status(&env, &status, today).is_none(),
             "no goal → compute_goal_status must return None");
+}
+
+// ── C-05: `rollover = true` carried nothing without an `[envelope_allocations]` key ──
+
+/// Write a fixture dir with a caller-supplied journal (the module's
+/// `fixture_dir` always writes `BASE_JOURNAL`).
+fn fixture_dir_with_journal(toml_body: &str, journal: &str) -> (TempDir, PathBuf) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), toml_body).unwrap();
+    fs::write(dir.path().join("accounts.journal"), MINIMAL_ACCOUNTS).unwrap();
+    fs::write(dir.path().join("envelopes.journal"), journal).unwrap();
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+const TWO_MONTH_JOURNAL: &str = "\
+2026-01-10 * Corner store
+    expenses:food:groceries  $100.00
+    liabilities:credit:amex  -$100.00
+
+2026-02-10 * Corner store
+    expenses:food:groceries  $100.00
+    liabilities:credit:amex  -$100.00
+";
+
+/// The carryover walk was anchored to the earliest `[envelope_allocations]` key
+/// in the *whole config*. A household that sets `default_monthly` and never
+/// writes a per-month allocation has no such key, so `earliest` was `None` and
+/// every `rollover = true` envelope reported `carryover = 0` forever — the
+/// feature the flag names did nothing, silently, for the config shape a
+/// household is most likely to write. Report `C:C-05`.
+#[test]
+fn c_05_rollover_carries_with_no_envelope_allocations_key_at_all() {
+    let toml = toml_with_envelopes(
+        "[[envelope]]
+name = \"Groceries\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+rollover = true
+",
+    );
+    let (_d, path) = fixture_dir_with_journal(&toml, TWO_MONTH_JOURNAL);
+    let store = GleanStore::from_dir(&path).unwrap();
+
+    // January is the anchor month: nothing carries into it.
+    let jan = &store.get_envelope_status(2026, 1).unwrap()[0];
+    assert_eq!(jan.carryover, dec!(0));
+    assert_eq!(jan.available, dec!(500.00), "600 allocated - 100 spent");
+
+    // February must carry January's $500 surplus.
+    let feb = &store.get_envelope_status(2026, 2).unwrap()[0];
+    assert_eq!(feb.allocated, dec!(600.00));
+    assert_eq!(feb.spent,     dec!(100.00));
+    assert_eq!(feb.carryover, dec!(500.00), "January's surplus must roll forward");
+    assert_eq!(feb.available, dec!(1000.00), "600 allocated + 500 carried - 100 spent");
+}
+
+/// The other half of the same global anchor: an envelope that did not exist
+/// before some other envelope's earliest allocation key accrued phantom
+/// `default_monthly` carryover for months it was never funded in. Anchoring per
+/// envelope is what fixes both halves — anchoring globally to "earliest month
+/// with spending" would fix only the first.
+#[test]
+fn c_05_a_later_envelope_accrues_no_phantom_carryover() {
+    const JOURNAL: &str = "\
+2026-01-10 * Corner store
+    expenses:food:groceries  $100.00
+    liabilities:credit:amex  -$100.00
+
+2026-02-10 * Corner store
+    expenses:food:groceries  $100.00
+    liabilities:credit:amex  -$100.00
+
+2026-02-14 * Olive Garden
+    expenses:food:restaurants  $50.00
+    liabilities:credit:amex    -$50.00
+";
+    let toml = toml_with_envelopes(
+        "[[envelope]]
+name = \"Groceries\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+rollover = true
+
+[[envelope]]
+name = \"Dining\"
+accounts = [\"expenses:food:restaurants\"]
+default_monthly = \"200.00\"
+rollover = true
+
+[envelope_allocations.\"2026-01\"]
+Groceries = \"600.00\"
+",
+    );
+    let (_d, path) = fixture_dir_with_journal(&toml, JOURNAL);
+    let store = GleanStore::from_dir(&path).unwrap();
+    let feb = store.get_envelope_status(2026, 2).unwrap();
+
+    let groceries = feb.iter().find(|e| e.name == "Groceries").unwrap();
+    assert_eq!(groceries.carryover, dec!(500.00), "Groceries is anchored at its January key");
+
+    let dining = feb.iter().find(|e| e.name == "Dining").unwrap();
+    assert_eq!(
+        dining.carryover, dec!(0),
+        "Dining had no January allocation and no January spending — it must not \
+         accrue a month of default_monthly it never had"
+    );
+    assert_eq!(dining.available, dec!(150.00), "200 allocated - 50 spent");
+}
+
+// ── C-06: goal status was evaluated against the wall clock, whatever month was asked for ──
+
+const VACATION_TOML_BODY: &str = "[[envelope]]
+name = \"Vacation\"
+accounts = [\"assets:savings\"]
+default_monthly = \"0.00\"
+rollover = true
+goal = { kind = \"target_by_date\", amount = \"1500.00\", target_date = \"2026-12-01\" }
+";
+
+/// `(year, month)` drove allocation and spend; `days`, `is_overdue` and
+/// `months_remaining` came from `chrono::Local::now()` inside the same function.
+/// Asking for 2026-01, 2026-08 and 2027-01 returned identical goal arithmetic —
+/// including `is_overdue = false` for January 2027, a month *after* the goal's
+/// 2026-12-01 deadline. Report `C:C-06`.
+#[test]
+fn c_06_envelope_status_as_of_uses_the_month_it_was_asked_for() {
+    let toml = toml_with_envelopes(VACATION_TOML_BODY);
+    let (_d, path) = fixture_dir_with_journal(&toml, "");
+    let store = GleanStore::from_dir(&path).unwrap();
+
+    let goal_at = |y: i32, m: u32, d: (i32, u32, u32)| {
+        let today = NaiveDate::from_ymd_opt(d.0, d.1, d.2).unwrap();
+        store.get_envelope_status_as_of(y, m, today).unwrap()[0]
+            .goal
+            .clone()
+            .expect("the envelope has a target_by_date goal")
+    };
+
+    // A month after the deadline is overdue, and the whole remaining gap is the
+    // monthly number (the UI renders that as "catch up immediately").
+    let jan27 = goal_at(2027, 1, (2027, 1, 31));
+    assert!(jan27.is_overdue, "January 2027 is after the 2026-12-01 deadline");
+    assert_eq!(jan27.needed_per_month, Some(dec!(1500.00)));
+
+    // The report's wall-clock observation, now reproduced deterministically.
+    let aug26 = goal_at(2026, 8, (2026, 8, 25));
+    assert!(!aug26.is_overdue);
+    assert_eq!(aug26.needed_per_month, Some(dec!(375.00)), "(1500 - 0) / 4 months");
+
+    // January 2026 has ten more months of runway than August does, so it cannot
+    // report the same monthly number. Before the fix all three were identical.
+    let jan26 = goal_at(2026, 1, (2026, 1, 31));
+    assert!(!jan26.is_overdue);
+    assert_ne!(
+        jan26.needed_per_month, aug26.needed_per_month,
+        "eleven months of runway must not report August's four-month figure"
+    );
+    assert_eq!(jan26.needed_per_month, Some(dec!(1500.00) / rust_decimal::Decimal::from(11))); // made-up amount
+}
+
+/// The wall-clock entry point is a wrapper passing
+/// `min(Local::now(), end_of_requested_month)`, so a month already in the past
+/// is evaluated at its own end rather than at today.
+#[test]
+fn c_06_wall_clock_wrapper_clamps_to_the_end_of_a_past_month() {
+    let toml = toml_with_envelopes(VACATION_TOML_BODY);
+    let (_d, path) = fixture_dir_with_journal(&toml, "");
+    let store = GleanStore::from_dir(&path).unwrap();
+
+    let end_of_jan = NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+    let wall     = store.get_envelope_status(2026, 1).unwrap()[0].goal.clone().unwrap();
+    let clamped  = store.get_envelope_status_as_of(2026, 1, end_of_jan).unwrap()[0]
+        .goal.clone().unwrap();
+    assert_eq!(
+        wall.needed_per_month, clamped.needed_per_month,
+        "asking for January must evaluate the goal at the end of January"
+    );
+    assert_eq!(wall.is_overdue, clamped.is_overdue);
+}
+
+// ── C-17: `target_by_date` reported `on_track = true` at 0 % progress ────────
+
+fn vacation_goal(target_date: &str) -> Envelope {
+    Envelope {
+        name:            "Vacation".into(),
+        accounts:        vec!["assets:savings".into()],
+        default_monthly: "0.00".into(),
+        rollover:        true,
+        goal: Some(EnvelopeGoal {
+            kind:        "target_by_date".into(),
+            amount:      "1500.00".into(),
+            target_date: Some(target_date.into()),
+        }),
+    }
+}
+
+/// The code set `expected = ZERO` for the not-met/not-overdue case and tested
+/// `progress >= expected`, which is true at **zero** — so every unmet,
+/// not-yet-overdue goal reported `on_track = true` and the flag carried no
+/// information until the deadline passed. Report `C:C-17`.
+#[test]
+fn c_17_target_by_date_at_zero_progress_is_not_on_track() {
+    let env    = vacation_goal("2026-12-01");
+    let today  = NaiveDate::from_ymd_opt(2026, 8, 25).unwrap();
+    let status = status_stub("Vacation", dec!(0), dec!(0), dec!(0));
+
+    let g = compute_goal_status(&env, &status, today).unwrap();
+    assert_eq!(g.progress, Decimal::ZERO);
+    assert!(!g.is_overdue, "the deadline has not passed");
+    assert!(!g.on_track, "$0.00 saved toward a $1,500.00 goal is not on track");
+    assert_eq!(g.needed_per_month, Some(dec!(375.00)));
+}
+
+/// The comment's own leniency rule, now true: any positive progress counts
+/// while the deadline is still ahead.
+#[test]
+fn c_17_target_by_date_with_some_progress_is_on_track() {
+    let env    = vacation_goal("2026-12-01");
+    let today  = NaiveDate::from_ymd_opt(2026, 8, 25).unwrap();
+    let status = status_stub("Vacation", dec!(0), dec!(0), dec!(1));
+    let g = compute_goal_status(&env, &status, today).unwrap();
+    assert!(g.progress > Decimal::ZERO);
+    assert!(g.on_track, "any positive progress before the deadline counts");
+}
+
+/// A met goal is on track whatever the date; an overdue unmet one never is,
+/// however much was saved.
+#[test]
+fn c_17_met_and_overdue_goals_keep_their_existing_verdicts() {
+    let today = NaiveDate::from_ymd_opt(2026, 8, 25).unwrap();
+
+    let met = compute_goal_status(
+        &vacation_goal("2026-12-01"),
+        &status_stub("Vacation", dec!(0), dec!(0), dec!(1500)),
+        today,
+    ).unwrap();
+    assert_eq!(met.progress, Decimal::ONE);
+    assert!(met.on_track);
+
+    let overdue_met = compute_goal_status(
+        &vacation_goal("2026-03-01"),
+        &status_stub("Vacation", dec!(0), dec!(0), dec!(1500)),
+        today,
+    ).unwrap();
+    assert!(overdue_met.is_overdue);
+    assert!(overdue_met.on_track, "an already-met goal stays on track past its date");
+
+    let overdue_partial = compute_goal_status(
+        &vacation_goal("2026-03-01"),
+        &status_stub("Vacation", dec!(0), dec!(0), dec!(750)),
+        today,
+    ).unwrap();
+    assert!(overdue_partial.is_overdue);
+    assert!(!overdue_partial.on_track, "an overdue unmet goal is never on track");
 }

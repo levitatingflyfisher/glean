@@ -14,6 +14,7 @@ vi.mock('../api', () => ({
   getToBeBudgeted:              vi.fn(),
   getEnvelopeHistories:         vi.fn(),
   getGoalProgress:              vi.fn(),
+  getPayEnvelopes:              vi.fn(),
   fmtUsd: (s: string | null | undefined) => s ?? '$0.00',
 }));
 
@@ -56,6 +57,7 @@ beforeEach(() => {
   // EnvelopeSparkline.test.tsx; Budget tests should not depend on them.
   mockApi.getEnvelopeHistories.mockResolvedValue([]);
   mockApi.getGoalProgress.mockResolvedValue([]);
+  mockApi.getPayEnvelopes.mockResolvedValue([]);
 });
 
 describe('Budget.tsx', () => {
@@ -66,6 +68,22 @@ describe('Budget.tsx', () => {
     await waitFor(() =>
       expect(screen.getByText(/Envelope budgeting is off/i)).toBeInTheDocument()
     );
+  });
+
+  it('names what an envelope covers in household words, the paths on hover', async () => {
+    mockApi.hasEnvelopes.mockResolvedValue(true);
+    mockApi.getEnvelopeStatus.mockResolvedValue([FOOD_OK, DINING_OVER]);
+    render(<Budget period={APR_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    await waitFor(() => expect(screen.getByText('Food')).toBeInTheDocument());
+    // No raw ledger path on screen.
+    expect(document.body.textContent).not.toMatch(/expenses:/);
+    // "Food" covers Food: saying so again is noise, so only the hover has it.
+    expect(screen.getByText('Food')).toHaveAttribute('title', 'expenses:food');
+    // "Dining Out" covers Restaurants: worth a line.
+    expect(screen.getByText('Covers Restaurants')).toBeInTheDocument();
+    expect(screen.getByText('Dining Out')).toHaveAttribute('title', 'expenses:food:restaurants');
+    // An overspend is said plainly, not shouted.
+    expect(document.body.textContent).not.toMatch(/OVERSPENT/);
   });
 
   it('renders each envelope as a row with progress bar', async () => {
@@ -247,7 +265,7 @@ describe('Budget.tsx', () => {
       {
         ...FOOD_OK,
         goal: {
-          kind:             'monthly_funding',
+          kind:             'monthly_refill',
           amount:           '600.00',
           progress:         '1.0',
           on_track:         true,
@@ -327,5 +345,39 @@ describe('Budget.tsx', () => {
     // Neutral state must NOT carry the available or over classes.
     expect(card?.className).not.toMatch(/tbb-available/);
     expect(card?.className).not.toMatch(/tbb-over/);
+  });
+});
+
+describe('Budget: pay booked gross', () => {
+  it('lists what pay withheld as self-filling envelopes and takes it off the top of To Be Budgeted', async () => {
+    mockApi.hasEnvelopes.mockResolvedValue(true);
+    mockApi.getEnvelopeStatus.mockResolvedValue([FOOD_OK]);
+    mockApi.getToBeBudgeted.mockResolvedValue({
+      month: '2026-04', income: '5600.00', withheld: '1040.00', allocated: '1000.00',
+      available: '3560.00', state: 'Available',
+    });
+    mockApi.getPayEnvelopes.mockResolvedValue([
+      { name: 'From pay: taxes · federal', accounts: ['expenses:taxes:federal'], allocated: '600.00', spent: '600.00',
+        carryover: '0', available: '0', rollover: false, auto: true },
+      { name: 'From pay: retirement · 401k', accounts: ['assets:retirement:401k'], allocated: '300.00', spent: '300.00',
+        carryover: '0', available: '0', rollover: false, auto: true },
+    ]);
+    render(<Budget period={APR_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    const pay = await screen.findByTestId('pay-envelopes');
+    expect(pay.textContent).toContain('From pay: taxes · federal');
+    expect(pay.textContent).toContain('600.00 filled · 600.00 spent');
+    expect(pay.querySelectorAll('.overspent').length).toBe(0);
+    expect(screen.getByTestId('tbb-card').textContent).toContain('1040.00 withheld from pay');
+    // Not one of the household's envelopes: no allocation box for it.
+    expect(screen.queryByLabelText('Allocation for From pay: taxes · federal')).toBeNull();
+  });
+
+  it('a household booking net pay sees nothing new', async () => {
+    mockApi.hasEnvelopes.mockResolvedValue(true);
+    mockApi.getEnvelopeStatus.mockResolvedValue([FOOD_OK]);
+    render(<Budget period={APR_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    await screen.findByText('Food');
+    expect(screen.queryByTestId('pay-envelopes')).toBeNull();
+    expect(screen.getByTestId('tbb-card').textContent).not.toContain('withheld');
   });
 });

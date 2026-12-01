@@ -19,6 +19,9 @@ pub enum Institution {
     Ally,
     Wealthfront,
     Sofi,
+    /// A pay statement (Rippling, ADP) — booked as one
+    /// split transaction by `importer::paystub`, not row by row.
+    Paystub,
     Unknown,
 }
 
@@ -41,8 +44,72 @@ impl Institution {
             Institution::Ally          => "ally",
             Institution::Wealthfront   => "wealthfront",
             Institution::Sofi          => "sofi",
+            Institution::Paystub       => "paystub",
             Institution::Unknown       => "unknown",
         }
+    }
+
+    /// Every real institution (not `Unknown`), in display order.
+    pub const ALL: &'static [Institution] = &[
+        Institution::ChaseChecking, Institution::ChaseSapphire, Institution::Amex,
+        Institution::Discover, Institution::CapitalOne, Institution::CapitalOnePdf,
+        Institution::Venmo, Institution::Fidelity, Institution::FidelityPdf,
+        Institution::Privacy, Institution::Citi, Institution::Square,
+        Institution::Zelle, Institution::Ally, Institution::Wealthfront,
+        Institution::Sofi, Institution::Paystub,
+    ];
+
+    /// Iterate [`Self::ALL`].
+    pub fn all() -> impl Iterator<Item = Institution> {
+        Self::ALL.iter().cloned()
+    }
+
+    /// Inverse of [`Self::slug`]. `None` for an unknown slug and for `Unknown`.
+    pub fn from_slug(slug: &str) -> Option<Institution> {
+        // A lookup over the real variants rather than a hand-kept match, so
+        // it cannot drift from `slug()`.
+        Self::all().find(|i| i.slug() == slug)
+    }
+
+    /// The bank's name as a person would say it. The `*Pdf` variants share
+    /// their bank's name; the format is said separately.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Institution::ChaseChecking => "Chase Checking",
+            Institution::ChaseSapphire => "Chase Sapphire",
+            Institution::Amex          => "Amex",
+            Institution::Discover      => "Discover",
+            Institution::CapitalOne | Institution::CapitalOnePdf => "Capital One",
+            Institution::Venmo         => "Venmo",
+            Institution::Fidelity | Institution::FidelityPdf => "Fidelity",
+            Institution::Privacy       => "Privacy.com",
+            Institution::Citi          => "Citi",
+            Institution::Square        => "Square",
+            Institution::Zelle         => "Zelle",
+            Institution::Ally          => "Ally",
+            Institution::Wealthfront   => "Wealthfront",
+            Institution::Sofi          => "SoFi",
+            Institution::Paystub       => "Paystubs (Rippling, ADP)",
+            Institution::Unknown       => "Unknown",
+        }
+    }
+
+    /// Whether glean reads this institution's CSV export.
+    pub fn reads_csv(&self) -> bool {
+        !matches!(
+            self,
+            Institution::CapitalOnePdf | Institution::FidelityPdf | Institution::Paystub | Institution::Unknown
+        )
+    }
+
+    /// Whether glean reads this institution's PDF statement (via pdftotext) —
+    /// the variants `detect_institution_from_pdf` can return.
+    pub fn reads_pdf(&self) -> bool {
+        matches!(
+            self,
+            Institution::ChaseChecking | Institution::ChaseSapphire | Institution::Amex
+                | Institution::CapitalOnePdf | Institution::FidelityPdf | Institution::Paystub
+        )
     }
 
     /// The hledger account to use when no config override is provided.
@@ -54,7 +121,7 @@ impl Institution {
             Institution::Discover      => "liabilities:credit:discover",
             Institution::CapitalOne    => "liabilities:credit:capital-one",
             Institution::CapitalOnePdf => "liabilities:credit:capital-one",
-            Institution::Venmo         => "assets:checking:venmo",
+            Institution::Venmo         => "assets:venmo",
             Institution::Fidelity      => "assets:retirement:fidelity",
             Institution::FidelityPdf   => "assets:investments:fidelity",
             Institution::Privacy       => "assets:debit:privacy",
@@ -64,6 +131,9 @@ impl Institution {
             Institution::Ally          => "assets:checking:ally",
             Institution::Wealthfront   => "assets:investments:wealthfront",
             Institution::Sofi          => "assets:checking:sofi",
+            // A stub's net goes where `[paystub] deposit_account` says; this
+            // is only the name an `[import.accounts]` lookup falls back to.
+            Institution::Paystub       => "assets:checking",
             Institution::Unknown       => "assets:uncategorized",
         }
     }
@@ -87,6 +157,7 @@ impl Institution {
             Institution::Ally          => "ally-csv",
             Institution::Wealthfront   => "wealthfront-csv",
             Institution::Sofi          => "sofi-csv",
+            Institution::Paystub       => "paystub-pdf",
             Institution::Unknown       => "unknown-csv",
         }
     }
@@ -97,8 +168,8 @@ impl Institution {
 pub fn detect_institution(_path: &Path, headers: &[String]) -> Institution {
     let h: Vec<&str> = headers.iter().map(|s| s.as_str()).collect();
 
-    // Venmo: unique "Username" + "Funding Source"
-    if h.contains(&"Username") && h.contains(&"Funding Source") {
+    // Venmo: either export's header — see `is_venmo_header`.
+    if crate::importer::parsers::venmo::is_venmo_header(&h) {
         return Institution::Venmo;
     }
     // Capital One: has "Card No." + both "Debit" and "Credit" columns
@@ -236,9 +307,65 @@ pub fn detect_institution_from_pdf(text: &str) -> Institution {
     if head.contains("Fidelity Investments") || head.contains("Fidelity Brokerage") {
         return Institution::FidelityPdf;
     }
+    // Capital One card statements open with the card's name ("Quicksilver
+    // Credit Card | …") and print the brand only further down, past `head`.
+    // Checked last, so a statement that merely mentions a Capital One
+    // payment never outranks its own bank's header.
+    if text.contains("capitalone.com") && text.contains("days in Billing Cycle") {
+        return Institution::CapitalOnePdf;
+    }
 
     Institution::Unknown
 }
+
+/// What the importer reads, for every surface's "Supported:" line — built
+/// from [`Institution::ALL`] and the configured custom parsers, so the list
+/// cannot drift from the code the way a hand-typed one did.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SupportedFormats {
+    /// Banks whose CSV export is detected.
+    pub csv: Vec<String>,
+    /// Banks whose PDF statement is detected.
+    pub pdf: Vec<String>,
+    /// `display_name`s of `[[import.custom_parser]]` entries.
+    pub custom: Vec<String>,
+    /// Whether `pdftotext` is on PATH — PDF import needs it.
+    pub pdf_available: bool,
+}
+
+impl SupportedFormats {
+    pub fn new(custom: &[CustomParserConfig], pdf_available: bool) -> Self {
+        let mut csv: Vec<String> = Vec::new();
+        let mut pdf: Vec<String> = Vec::new();
+        for i in Institution::all() {
+            let name = i.display_name().to_string();
+            if i.reads_csv() && !csv.contains(&name) { csv.push(name.clone()); }
+            if i.reads_pdf() && !pdf.contains(&name) { pdf.push(name); }
+        }
+        let custom = custom.iter()
+            .map(|c| if c.display_name.is_empty() { c.slug.clone() } else { c.display_name.clone() })
+            .collect();
+        Self { csv, pdf, custom, pdf_available }
+    }
+
+    /// The same facts as lines of text, ending with what to do when a bank
+    /// is missing.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![format!("CSV: {}", self.csv.join(", "))];
+        let needs = if self.pdf_available { "" } else { " (needs pdftotext, not found)" };
+        out.push(format!("PDF: {}{needs}", self.pdf.join(", ")));
+        if !self.custom.is_empty() {
+            out.push(format!("Your custom parsers: {}", self.custom.join(", ")));
+        }
+        out.push(MISSING_BANK_HINT.to_string());
+        out
+    }
+}
+
+/// What to do when a bank is not in the list.
+pub const MISSING_BANK_HINT: &str =
+    "Bank missing? Add an [[import.custom_parser]] block to glean.toml (see docs/how-to/import-statements.md), \
+     or import the CSV in the desktop app and map its columns.";
 
 #[cfg(test)]
 mod pdf_detection_tests {
@@ -275,5 +402,50 @@ mod pdf_detection_tests {
         // with accented names or €/£ symbols near the header.
         let text = format!("{}\u{20AC}", "a".repeat(999));
         assert_eq!(detect_institution_from_pdf(&text), Institution::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod supported_formats_tests {
+    use super::*;
+
+    /// Adding a variant without listing it in `ALL` must fail here: the match
+    /// is exhaustive, so a new variant breaks the build until it is placed.
+    #[test]
+    fn all_lists_every_real_variant() {
+        for i in Institution::ALL {
+            match i {
+                Institution::Unknown => panic!("Unknown is not a real institution"),
+                Institution::ChaseChecking | Institution::ChaseSapphire | Institution::Amex
+                | Institution::Discover | Institution::CapitalOne | Institution::CapitalOnePdf
+                | Institution::Venmo | Institution::Fidelity | Institution::FidelityPdf
+                | Institution::Privacy | Institution::Citi | Institution::Square
+                | Institution::Zelle | Institution::Ally | Institution::Wealthfront
+                | Institution::Sofi | Institution::Paystub => {}
+            }
+            assert_eq!(Institution::from_slug(i.slug()).as_ref(), Some(i));
+        }
+        assert_eq!(Institution::ALL.len(), 17);
+    }
+
+    #[test]
+    fn the_supported_line_is_built_from_the_enum_and_config() {
+        let custom = vec![CustomParserConfig {
+            slug: "mycu".into(), display_name: "My Credit Union".into(), ..Default::default()
+        }];
+        let f = SupportedFormats::new(&custom, false);
+        assert!(f.csv.contains(&"SoFi".to_string()) && f.csv.contains(&"Privacy.com".to_string()));
+        assert!(!f.csv.contains(&"Unknown".to_string()));
+        assert_eq!(
+            f.pdf,
+            ["Chase Checking", "Chase Sapphire", "Amex", "Capital One", "Fidelity",
+             "Paystubs (Rippling, ADP)"],
+        );
+        assert!(!f.csv.iter().any(|n| n.starts_with("Paystubs")), "paystubs are PDF only");
+        assert_eq!(f.csv.iter().filter(|n| *n == "Capital One").count(), 1, "one name per bank");
+        let lines = f.lines();
+        assert!(lines[1].contains("needs pdftotext"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("My Credit Union")), "{lines:?}");
+        assert!(lines.last().unwrap().starts_with("Bank missing?"), "{lines:?}");
     }
 }

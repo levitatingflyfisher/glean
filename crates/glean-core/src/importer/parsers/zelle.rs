@@ -1,10 +1,10 @@
 use crate::{
-    error::{GleanError, Result},
+    error::Result,
     importer::record::ImportRecord,
 };
 use std::path::Path;
 use super::CsvParser;
-use super::csv_common::{open_csv_reader, parse_csv_amount, parse_csv_date};
+use super::csv_common::{open_csv_rows, parse_csv_amount, parse_csv_date};
 
 /// Standalone Zelle CSV export.
 ///
@@ -24,12 +24,13 @@ pub struct ZelleParser;
 
 impl CsvParser for ZelleParser {
     fn parse(&self, path: &Path) -> Result<Vec<ImportRecord>> {
-        let mut rdr = open_csv_reader(path, /*trim_headers*/ false, /*flexible*/ false)?;
+        let rows = open_csv_rows(path, /*trim_headers*/ false, /*flexible*/ false)?;
 
         let mut records = Vec::new();
-        for (idx, result) in rdr.records().enumerate() {
-            let row = result.map_err(|e| GleanError::CsvError(e.to_string()))?;
-            let row_num  = idx + 2;
+        for csv_row in rows {
+            let csv_row = csv_row?;
+            let row = &csv_row.record;
+            let row_num  = csv_row.row_num;
             // Columns: Date(0), Description(1), Type(2), Amount(3)
             let date_str = row.get(0).unwrap_or("").trim();
             let payee    = row.get(1).unwrap_or("").trim().to_string();
@@ -41,7 +42,7 @@ impl CsvParser for ZelleParser {
             let csv_amount = parse_csv_amount(amt_str, row_num)?;
             let amount = -csv_amount;
 
-            records.push(ImportRecord { date, payee, amount, raw_row: row_num });
+            records.push(ImportRecord { date, payee, amount, raw_row: row_num, source_line: csv_row.line, notes: None });
         }
         Ok(records)
     }

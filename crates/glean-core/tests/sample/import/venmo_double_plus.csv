@@ -1,0 +1,2 @@
+Username,ID,Datetime,Type,Status,Note,From,To,Amount (total),Amount (tip),Amount (tax),Amount (fee),Funding Source,Destination,Beginning Balance,Ending Balance,Statement Period Venmo Fees,Terminal Location,Year to Date Venmo Fees,Disclaimer
+jdoe,115,2026-03-09T12:00:00,Payment,Complete,Double plus,Bob Johnson,John Doe,"+ +25.00",,,,,,75.00,100.00,,,0.00,

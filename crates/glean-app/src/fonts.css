@@ -1,0 +1,53 @@
+/* The OpenHearth fleet faces, bundled — never fetched at runtime.
+ *
+ * Fleet ruling (ohStyle CLAUDE.md "Bundle the fonts"; openHearthStyleGuide.md
+ * §3.1): Lora for headings, Nunito for UI, both OFL; the canonical files are
+ * ohStyle's openhearth_design/fonts/, copied here byte-for-byte with OFL.txt.
+ * Exactly the faces that exist — Lora 400, 400 italic, 500, 700; Nunito 400,
+ * 500, 600, 700. There is no Lora 300/600 and no Nunito italic anywhere in the
+ * fleet, and `font-synthesis: none` (index.css) stops the browser faking one.
+ * Monospace is the platform's `monospace`: no mono face is bundled in the
+ * fleet. The app used to load all of this from Google Fonts on every
+ * launch (persona run 2026-10, M-7) — a third-party request from an app whose
+ * promise is that nothing leaves the machine. */
+
+@font-face {
+  font-family: 'Lora';
+  src: url('./assets/fonts/Lora-Regular.ttf') format('truetype');
+  font-weight: 400; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: 'Lora';
+  src: url('./assets/fonts/Lora-Italic.ttf') format('truetype');
+  font-weight: 400; font-style: italic; font-display: swap;
+}
+@font-face {
+  font-family: 'Lora';
+  src: url('./assets/fonts/Lora-Medium.ttf') format('truetype');
+  font-weight: 500; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: 'Lora';
+  src: url('./assets/fonts/Lora-Bold.ttf') format('truetype');
+  font-weight: 700; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: 'Nunito';
+  src: url('./assets/fonts/Nunito-Regular.ttf') format('truetype');
+  font-weight: 400; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: 'Nunito';
+  src: url('./assets/fonts/Nunito-Medium.ttf') format('truetype');
+  font-weight: 500; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: 'Nunito';
+  src: url('./assets/fonts/Nunito-SemiBold.ttf') format('truetype');
+  font-weight: 600; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: 'Nunito';
+  src: url('./assets/fonts/Nunito-Bold.ttf') format('truetype');
+  font-weight: 700; font-style: normal; font-display: swap;
+}

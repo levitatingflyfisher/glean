@@ -1,6 +1,11 @@
+pub mod basis;
+pub mod buckets;
 pub mod envelopes;
 pub mod five_numbers;
+pub mod pace;
 pub mod reports;
+pub mod safe_to_spend;
+pub mod savings;
 pub mod tbb;
 pub mod tithing;
 
@@ -9,14 +14,19 @@ pub mod tithing;
 // A single definition keeps validation rules (e.g. rejecting month-00)
 // consistent automatically.
 
-/// Parse "YYYY-MM" → (year, month). Returns None on malformed input or an
-/// out-of-range month. Accepts both zero-padded ("2026-04") and unpadded
-/// ("2026-4") months for lenient caller input.
+/// Parse "YYYY-MM" → (year, month). Returns None on malformed input, an
+/// out-of-range month, or a year outside `store::FIRST_YEAR..=LAST_YEAR` —
+/// outside that range chrono has no date and callers used to fall back to a
+/// 1970 window. Accepts both zero-padded ("2026-04") and unpadded ("2026-4")
+/// months for lenient caller input.
 pub(crate) fn parse_month_key(s: &str) -> Option<(i32, u32)> {
     let mut parts = s.split('-');
     let y: i32 = parts.next()?.parse().ok()?;
     let m: u32 = parts.next()?.parse().ok()?;
     if parts.next().is_some() || !(1..=12).contains(&m) {
+        return None;
+    }
+    if !(crate::store::FIRST_YEAR..=crate::store::LAST_YEAR).contains(&y) {
         return None;
     }
     Some((y, m))
@@ -35,6 +45,25 @@ pub(crate) fn prev_month(year: i32, month: u32) -> (i32, u32) {
 /// "YYYY-MM" key string (always zero-padded).
 pub(crate) fn format_month_key(year: i32, month: u32) -> String {
     format!("{year}-{month:02}")
+}
+
+/// Flip the sign of a figure that is stored under hledger's credit convention
+/// and reported positive — without minting a negative zero.
+///
+/// Report `A:A-MONEY-2` (≡ `C:C-15`): `rust_decimal`'s `Neg` flips the sign flag
+/// unconditionally, so `-Decimal::ZERO` answers true to `is_sign_negative()` and
+/// renders `-0`. A month with no income printed `Income  -0`, serialised
+/// `"income": "-0"`, and rendered `$-0.00` on the TUI dashboard — a form
+/// `fmt_usd`'s sign test cannot catch, because `-0 < 0` is false. The numbers
+/// derived from it were right all along (`is_zero()` is true for `-0`); what is
+/// wrong is the value a consumer doing exact decimal comparison reads back.
+///
+/// Per standing-decisions A6 this is normalised **at the call sites only**. The
+/// negative zero is faithful `rust_decimal` behaviour and other call sites
+/// depend on the port matching it, so nothing in `money` / `rust_decimal`
+/// handling changes.
+pub(crate) fn negate(d: rust_decimal::Decimal) -> rust_decimal::Decimal {
+    if d.is_zero() { rust_decimal::Decimal::ZERO } else { -d }
 }
 
 #[cfg(test)]
@@ -56,5 +85,8 @@ mod tests {
         assert_eq!(parse_month_key("2026-00"), None);
         assert_eq!(parse_month_key("2026-4-extra"), None);
         assert_eq!(parse_month_key("not-a-month"), None);
+        assert_eq!(parse_month_key("300000-01"), None, "no 1970 fallback downstream");
+        assert_eq!(parse_month_key("1899-12"), None);
+        assert_eq!(parse_month_key("9999-12"), Some((9999, 12)));
     }
 }

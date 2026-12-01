@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import Recurring from '../screens/Recurring';
+import { renderWithUndo, entry } from './undoTestUtils';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/plugin-os', () => ({ platform: vi.fn() }));
@@ -13,6 +14,11 @@ vi.mock('../api', () => ({
   upcomingRecurrences:   vi.fn(),
   materializeRecurrence: vi.fn(),
   getPlatform:           vi.fn(),
+  undo:                  vi.fn(),
+  redo:                  vi.fn(),
+  undoStatus:            vi.fn(),
+  lastRecordedUndoId: vi.fn(),
+  reloadStore:           vi.fn(),
   fmtUsd:                (s: string | null | undefined) => s ?? '$0.00',
 }));
 
@@ -23,7 +29,7 @@ const FAKE_PERIOD = { year: 2026, month: 4, scope: 'month' as const };
 
 const STREAMCO = {
   name:           'Streamco',
-  amount:         '15.50',
+  amount:         '15.99',  // made-up amount
   cadence:        'monthly' as const,
   day_of_month:   5,
   day_of_week:    null,
@@ -62,6 +68,16 @@ describe('Recurring.tsx', () => {
     expect(screen.getByText('Payroll')).toBeInTheDocument();
     expect(screen.getByText(/monthly/i)).toBeInTheDocument();
     expect(screen.getByText(/weekly/i)).toBeInTheDocument();
+  });
+
+  it('titles each rule like a card and names its category, the paths on hover', async () => {
+    mockApi.listRecurrences.mockResolvedValue([PAYROLL_WEEKLY]);
+    render(<Recurring period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    await waitFor(() => expect(screen.getByText('Payroll')).toBeInTheDocument());
+    expect(screen.getByText('Payroll')).toHaveClass('t-card');
+    const line = screen.getByText(/Salary/);
+    expect(line.textContent).toBe('Salary · assets:checking:chase');
+    expect(line).toHaveAttribute('title', 'income:salary → assets:checking:chase');
   });
 
   it('shows empty state when no rules are configured', async () => {
@@ -107,7 +123,7 @@ describe('Recurring.tsx', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Add Rule/i }));
 
     fireEvent.change(screen.getByLabelText(/Name/i),           { target: { value: 'Streamco' } });
-    fireEvent.change(screen.getByLabelText(/Amount/i),         { target: { value: '15.50' } });
+    fireEvent.change(screen.getByLabelText(/Amount/i),         { target: { value: '15.99' } });  // made-up amount
     fireEvent.change(screen.getByLabelText(/Day of month/i),   { target: { value: '5' } });
     fireEvent.change(screen.getByLabelText(/Offset account/i), { target: { value: 'liabilities:credit:chase-sapphire:joint' } });
     fireEvent.change(screen.getByLabelText(/Category/i),       { target: { value: 'expenses:subscriptions' } });
@@ -118,7 +134,7 @@ describe('Recurring.tsx', () => {
     await waitFor(() =>
       expect(mockApi.addRecurrence).toHaveBeenCalledWith(expect.objectContaining({
         name:           'Streamco',
-        amount:         '15.50',
+        amount:         '15.99',  // made-up amount
         cadence:        'monthly',
         day_of_month:   5,
         offset_account: 'liabilities:credit:chase-sapphire:joint',
@@ -134,7 +150,7 @@ describe('Recurring.tsx', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Add Rule/i }));
 
     // Leave name blank but fill other required fields.
-    fireEvent.change(screen.getByLabelText(/Amount/i),         { target: { value: '15.50' } });
+    fireEvent.change(screen.getByLabelText(/Amount/i),         { target: { value: '15.99' } });  // made-up amount
     fireEvent.change(screen.getByLabelText(/Day of month/i),   { target: { value: '5' } });
     fireEvent.change(screen.getByLabelText(/Offset account/i), { target: { value: 'x' } });
     fireEvent.change(screen.getByLabelText(/Category/i),       { target: { value: 'y' } });
@@ -146,28 +162,23 @@ describe('Recurring.tsx', () => {
     expect(mockApi.addRecurrence).not.toHaveBeenCalled();
   });
 
-  it('delete button prompts confirmation and calls deleteRecurrence on confirm', async () => {
+  // WP-02: no confirmation dialog — Delete acts at once, and the notice at
+  // the locus offers the universal Undo for exactly that deletion.
+  it('delete acts at once and offers an Undo bound to the deletion', async () => {
     mockApi.listRecurrences.mockResolvedValue([STREAMCO]);
-    render(<Recurring period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
+    const deleted = entry('d1', 'Deleted the recurring Streamco');
+    mockApi.undoStatus.mockResolvedValue({ undo: deleted, redo: null });
+    mockApi.lastRecordedUndoId.mockResolvedValue(deleted.id);
+    mockApi.undo.mockResolvedValue({ ...deleted, undone: true });
+    renderWithUndo(<Recurring period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
     await waitFor(() => screen.getByText('Streamco'));
     fireEvent.click(screen.getByRole('button', { name: /Delete/i }));
-    // Confirm modal appears with Cancel + Delete; click the modal's Delete.
-    await waitFor(() => screen.getByText(/Delete recurring rule\?/i));
-    const deleteButtons = screen.getAllByRole('button', { name: /^Delete$/i });
-    fireEvent.click(deleteButtons[deleteButtons.length - 1]);
-    await waitFor(() =>
-      expect(mockApi.deleteRecurrence).toHaveBeenCalledWith('Streamco')
-    );
-  });
-
-  it('delete button does nothing when confirmation is cancelled', async () => {
-    mockApi.listRecurrences.mockResolvedValue([STREAMCO]);
-    render(<Recurring period={FAKE_PERIOD} reloadKey={0} reload={vi.fn()} isMobile={false} />);
-    await waitFor(() => screen.getByText('Streamco'));
-    fireEvent.click(screen.getByRole('button', { name: /Delete/i }));
-    await waitFor(() => screen.getByText(/Delete recurring rule\?/i));
-    fireEvent.click(screen.getByRole('button', { name: /Cancel/i }));
-    expect(mockApi.deleteRecurrence).not.toHaveBeenCalled();
+    await waitFor(() => expect(mockApi.deleteRecurrence).toHaveBeenCalledWith('Streamco'));
+    expect(screen.queryByText(/Delete recurring rule\?/i)).toBeNull();
+    expect((await screen.findByTestId('recurring-notice')).textContent).toContain('Deleted Streamco');
+    fireEvent.click(await screen.findByRole('button', { name: /^undo$/i }));
+    await waitFor(() => expect(mockApi.undo).toHaveBeenCalledWith('d1'));
+    await waitFor(() => expect(screen.queryByTestId('recurring-notice')).toBeNull());
   });
 
   it('CRUD buttons are disabled on mobile (read-only)', async () => {

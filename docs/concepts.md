@@ -121,6 +121,22 @@ All analytics are pure functions of the journal, computed off the cache:
 
 - **Five Numbers** — income, expenses, net cash flow, savings rate, and net worth
   for a month or year. The at-a-glance health check.
+- **Where pay went** — gross pay split into **Taxes** (the `expenses:taxes`
+  tree), **Spent** (every other expense) and **Saved**, with Big purchases
+  beside them under As paid. Saved is a fact, not an intent: money that
+  stayed the household's, split by how locked-up it is — Invested
+  (Retirement, HSA, Brokerage), Cash (on-budget accounts net of credit cards)
+  and Debt paydown. A group whose balance fell is shown as *drawn from*, not
+  as negative saving; `equity:history`, the stand-in for the paying account
+  in records rebuilt from old spreadsheets, counts as Cash; transactions
+  touching any other `equity:*` account (opening balances, gains) are not
+  flows and are left out whole; and what cannot be placed (Spread out's
+  timing, an account in no known tree) is its own figure, so
+  `Earned − Taxes − Spent − Big purchases = Saved − Drawn + timing + not
+  placed` always holds. The savings rate is Saved (net of draws) over
+  after-tax pay. The Sankey and the boxes draw it; **Three buckets** shares
+  out the same after-tax pay as needs, wants and savings, so payroll 401k and
+  HSA count on both sides.
 - **Envelope budgeting** (YNAB-style) — you define `[[envelope]]`s, each mapping
   to expense account prefixes, with a default monthly allocation and optional
   per-month overrides. Glean tracks allocated vs. spent vs. available, supports
@@ -132,6 +148,13 @@ All analytics are pure functions of the journal, computed off the cache:
 - **Giving tracker** — a configurable percentage-of-income target (a `rate` over
   a set of base income accounts, minus exclusions) tracked against actual giving,
   for households that budget a fixed share of income to donate.
+- **Tags and scope** — tags (`trip:alps`, `kid:emma`) cut across categories:
+  "what did the trip cost, across flights, food and lodging?" Any view can be
+  narrowed to a **scope** — tags, accounts, a payee, a date range — and it is the
+  same analytics engine, just filtered: the Insights charts, Five Numbers and
+  `glean status`, `glean tag totals`. Flows are scoped; net worth, a balance of
+  accounts rather than a flow of transactions, never is. See
+  [Scope](reference/scope.md).
 
 ## Transfers and reimbursements
 

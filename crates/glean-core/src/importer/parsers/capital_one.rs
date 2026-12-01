@@ -3,23 +3,21 @@ use crate::{
     importer::record::ImportRecord,
 };
 use chrono::NaiveDate;
-use rust_decimal::Decimal;
-use std::{path::Path, str::FromStr};
+use std::path::Path;
 use super::CsvParser;
+use super::csv_common::{open_csv_rows, parse_csv_amount};
 
 pub struct CapitalOneParser;
 
 impl CsvParser for CapitalOneParser {
     fn parse(&self, path: &Path) -> Result<Vec<ImportRecord>> {
-        let file_str = path.to_string_lossy().to_string();
-        let mut rdr = csv::ReaderBuilder::new()
-            .has_headers(true)
-            .from_path(path)
-            .map_err(|e| GleanError::CsvError(format!("{}: {}", file_str, e)))?;
+        let rows = open_csv_rows(path, /*trim_headers*/ false, /*flexible*/ false)?;
 
         let mut records = Vec::new();
-        for (idx, result) in rdr.records().enumerate() {
-            let row = result.map_err(|e| GleanError::CsvError(e.to_string()))?;
+        for csv_row in rows {
+            let csv_row = csv_row?;
+            let row = &csv_row.record;
+            let row_num = csv_row.row_num;
             // Columns: Transaction Date(0), Posted Date(1), Card No.(2),
             //          Description(3), Category(4), Debit(5), Credit(6)
             let date_str = row.get(0).unwrap_or("").trim();
@@ -32,26 +30,32 @@ impl CsvParser for CapitalOneParser {
                 continue;
             }
 
+            // A row carrying both is ambiguous, and keeping one of the two
+            // amounts is the one answer that cannot be right (report `B:B-11`).
+            // Some exporters render a partially refunded charge this way; the
+            // Credit was dropped in silence and the journal came out $50 wrong
+            // *and balanced*, so no later check could catch it. generic.rs
+            // already rejects the same shape.
+            if !debit.is_empty() && !credit.is_empty() {
+                return Err(GleanError::CsvError(format!(
+                    "row {}: both Debit and Credit are populated", row_num
+                )));
+            }
+
             let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
                 .map_err(|_| GleanError::CsvError(
-                    format!("row {}: invalid date: {}", idx + 2, date_str)
+                    format!("row {}: invalid date: {}", row_num, date_str)
                 ))?;
 
             let amount = if !debit.is_empty() {
                 // Debit = outflow = positive
-                Decimal::from_str(&debit.replace(',', ""))
-                    .map_err(|_| GleanError::CsvError(
-                        format!("row {}: invalid debit: {}", idx + 2, debit)
-                    ))?
+                parse_csv_amount(debit, row_num)?
             } else {
                 // Credit = inflow = negative
-                -Decimal::from_str(&credit.replace(',', ""))
-                    .map_err(|_| GleanError::CsvError(
-                        format!("row {}: invalid credit: {}", idx + 2, credit)
-                    ))?
+                -parse_csv_amount(credit, row_num)?
             };
 
-            records.push(ImportRecord { date, payee, amount, raw_row: idx + 2 });
+            records.push(ImportRecord { date, payee, amount, raw_row: row_num, source_line: csv_row.line, notes: None });
         }
         Ok(records)
     }

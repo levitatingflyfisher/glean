@@ -241,3 +241,124 @@ account = "expenses:food:groceries"
         "CORNER GROCERY should be auto-categorized to expenses:food:groceries"
     );
 }
+
+// ─── Report `B:B-08` — an empty `payee_contains` sweeps every transaction ─────
+//
+// `str::contains("")` is true for every string, so `payee_contains = ""` — an
+// easy TOML typo — made one rule match every imported row and rewrite it to
+// that rule's account. `validate_rules` only ever compiled the regex, so the
+// config loaded without a word of complaint. An empty matcher is never what a
+// user meant to write; it is rejected at load, the way an invalid regex is.
+
+/// Write a minimal glean.toml carrying `rules_toml` and try to open the store.
+fn load_store_with_rules(rules_toml: &str) -> (tempfile::TempDir, glean_core::error::Result<GleanStore>) {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("glean.toml"),
+        format!(
+            r#"
+[tithing]
+base_accounts = ["income:salary"]
+exclude_accounts = []
+rate = 0.10
+
+[sync]
+journal_dir = "."
+cache_path = ":memory:"
+{rules_toml}
+"#
+        ),
+    )
+    .unwrap();
+    let store = GleanStore::from_dir(dir.path());
+    (dir, store)
+}
+
+#[test]
+fn b_08_empty_payee_contains_is_rejected_at_config_load() {
+    let (_dir, store) = load_store_with_rules(
+        r#"
+[[rules]]
+payee_contains = ""
+account = "expenses:swept:everything"
+"#,
+    );
+
+    let err = store.err().expect("an empty payee_contains must not load");
+    assert_eq!(
+        err.to_string(),
+        "Config error: Rule for 'expenses:swept:everything' has an empty payee_contains",
+    );
+}
+
+#[test]
+fn b_08_whitespace_only_payee_contains_is_rejected_at_config_load() {
+    let (_dir, store) = load_store_with_rules(
+        r#"
+[[rules]]
+payee_contains = "   "
+account = "expenses:swept:everything"
+"#,
+    );
+
+    let err = store.err().expect("a whitespace-only payee_contains must not load");
+    assert_eq!(
+        err.to_string(),
+        "Config error: Rule for 'expenses:swept:everything' has an empty payee_contains",
+    );
+}
+
+#[test]
+fn b_08_a_non_empty_payee_contains_still_loads() {
+    let (_dir, store) = load_store_with_rules(
+        r#"
+[[rules]]
+payee_contains = "CORNER GROCERY"
+account = "expenses:food:groceries"
+"#,
+    );
+    assert!(store.is_ok(), "an ordinary rule must still load");
+}
+
+// ─── Report `B:B-09` — a misspelled `direction` widens the rule ───────────────
+//
+// `rule_matches` lowercases `direction` and matches "inflow"/"outflow"; every
+// other value fell through `_ => {}`, applying *no* filter. So a typo did not
+// disable the rule, it widened it to both directions — and because the rule
+// rewrites whichever `:uncategorized` leg exists, an inflow landed in an
+// `expenses:` account carrying a negative amount. Validated at load; the
+// `_ => {}` arm stays unreachable.
+
+#[test]
+fn b_09_misspelled_direction_is_rejected_at_config_load() {
+    let (_dir, store) = load_store_with_rules(
+        r#"
+[[rules]]
+payee_contains = "REFUND"
+direction = "outlfow"
+account = "expenses:shopping"
+"#,
+    );
+
+    let err = store.err().expect("a misspelled direction must not load");
+    assert_eq!(
+        err.to_string(),
+        "Config error: Invalid direction in [[rules]] for account 'expenses:shopping': \
+         'outlfow' — expected 'inflow' or 'outflow'",
+    );
+}
+
+#[test]
+fn b_09_both_spellings_of_direction_still_load_in_any_case() {
+    for value in ["inflow", "outflow", "Outflow", "INFLOW"] {
+        let (_dir, store) = load_store_with_rules(&format!(
+            r#"
+[[rules]]
+payee_contains = "REFUND"
+direction = "{value}"
+account = "expenses:shopping"
+"#
+        ));
+        assert!(store.is_ok(), "direction = {value:?} must still load");
+    }
+}

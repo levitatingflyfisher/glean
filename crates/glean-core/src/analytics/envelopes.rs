@@ -12,7 +12,7 @@
 //! See `docs/superpowers/specs/2026-04-18-glean-envelope-budgeting.md`.
 
 use crate::{
-    db::{queries, rollup::PackedLedger},
+    db::queries,
     error::Result,
     models::config::{Envelope, GleanConfig},
 };
@@ -38,6 +38,10 @@ pub struct EnvelopeStatus {
     pub rollover: bool,
     /// Optional YNAB goal progress, computed if the envelope has a `goal`.
     pub goal: Option<EnvelopeGoalStatus>,
+    /// Filled and spent by pay itself (a tax, a 401k deduction on a gross
+    /// paycheck), not one of the household's `[[envelope]]`s: allocated and
+    /// spent are the same amount and it is never overspent.
+    pub auto: bool,
 }
 
 impl EnvelopeStatus {
@@ -53,13 +57,17 @@ impl EnvelopeStatus {
 /// Computed progress toward an envelope's YNAB-style goal.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct EnvelopeGoalStatus {
+    /// The canonical external label, not the raw TOML `goal.kind`: a config
+    /// spelled `monthly_funding` reports `monthly_refill` here, matching
+    /// `GoalProgress::goal_type` (report `C:C-13`).
     pub kind: String,
     pub amount: Decimal,
     /// 0.0–1.0 (clamped).
     pub progress: Decimal,
-    /// `progress >= expected_progress` — on-track when the envelope is
-    /// meeting the pace implied by the goal (balance goals: already met;
-    /// date goals: ahead of schedule; monthly goals: funded for this month).
+    /// On-track when the envelope is meeting what the goal asks of it: balance
+    /// and monthly goals must be met outright; a `target_by_date` goal is met
+    /// outright, or has some positive progress with its deadline still ahead
+    /// (report `C:C-17` — a real pace check needs a goal start date, `C:C-17b`).
     pub on_track: bool,
     /// Only set for `target_by_date` goals.
     pub needed_per_month: Option<Decimal>,
@@ -143,40 +151,64 @@ pub fn compute_envelope_history(
 /// Returns an empty vec if no envelopes are defined in the config.
 /// Envelopes appear in the same order as they do in `glean.toml`.
 ///
-/// Runs ONE `sum_postings_by_prefix_monthly` query per envelope over the
-/// full `[earliest .. target_month]` window, then folds the buckets in
-/// Rust to compute carryover. Previously carryover recursed monthly and
-/// re-queried each prefix per step (O(envelopes × months × prefixes)).
+/// Runs one anchor query plus one `sum_postings_by_prefix_monthly` query per
+/// envelope over that envelope's own `[anchor .. target_month]` window, then
+/// folds the buckets in Rust to compute carryover. Previously carryover
+/// recursed monthly and re-queried each prefix per step
+/// (O(envelopes × months × prefixes)).
 pub fn compute_envelope_status(
     conn: &Connection,
     config: &GleanConfig,
     year: i32,
     month: u32,
 ) -> Result<Vec<EnvelopeStatus>> {
+    let as_of = clamp_to_month_end(chrono::Local::now().date_naive(), year, month);
+    compute_envelope_status_as_of(conn, config, year, month, as_of)
+}
+
+/// [`compute_envelope_status`] with the date the goal arithmetic is evaluated
+/// against stated explicitly — the `_as_of` pattern `get_envelope_history` and
+/// `compute_goal_progress` already use.
+///
+/// Report `C:C-06`: `(year, month)` drove allocation and spend while `days`,
+/// `is_overdue` and `months_remaining` came from `chrono::Local::now()` inside
+/// the same function, so browsing to another month in the Budget screen showed
+/// that month's numbers with today's deadline arithmetic. Asking for 2026-01,
+/// 2026-08 and 2027-01 returned identical goal figures — including
+/// `is_overdue = false` for a month *after* the goal's deadline.
+pub fn compute_envelope_status_as_of(
+    conn: &Connection,
+    config: &GleanConfig,
+    year: i32,
+    month: u32,
+    as_of: NaiveDate,
+) -> Result<Vec<EnvelopeStatus>> {
     if config.envelopes.is_empty() {
         return Ok(Vec::new());
     }
 
-    let earliest = earliest_allocation_month(config);
-    let today    = chrono::Local::now().date_naive();
-    let target   = (year, month);
-    // Walk the months we'll need to touch for carryover. Either [earliest..target]
-    // or just [target] if no history is configured. Used as the map of keys for
-    // zero-fill and as an iteration order for the carryover fold.
-    let walk_months: Vec<(i32, u32)> = match earliest {
-        Some(e) if e <= target => month_range_inclusive(e, target),
-        _ => vec![target],
-    };
+    let today  = as_of;
+    let target = (year, month);
 
     let mut out = Vec::with_capacity(config.envelopes.len());
     for env in &config.envelopes {
+        // `C:C-05`: the walk is anchored PER ENVELOPE — the first month this
+        // envelope has an allocation key or any spending of its own. Either
+        // [anchor..target] or just [target] when the envelope has no history.
+        // Used as the map of keys for zero-fill and as the carryover fold's
+        // iteration order.
+        let anchor = envelope_anchor_month(conn, env, config)?;
+        let walk_months: Vec<(i32, u32)> = match anchor {
+            Some(a) if a <= target => month_range_inclusive(a, target),
+            _ => vec![target],
+        };
         let spending = spending_for_envelope_monthly(conn, &env.accounts, &walk_months)?;
         let allocated = allocation_for(env, config, year, month);
         let spent     = spending
             .get(&format_month_key(year, month))
             .copied()
             .unwrap_or(Decimal::ZERO);
-        let carryover = carryover_from_maps(env, config, target, earliest, &spending);
+        let carryover = carryover_from_maps(env, config, target, anchor, &spending);
         let available = allocated + carryover - spent;
         let status = EnvelopeStatus {
             name: env.name.clone(),
@@ -187,6 +219,7 @@ pub fn compute_envelope_status(
             available,
             rollover: env.rollover,
             goal: None,
+            auto: false,
         };
         let goal = compute_goal_status(env, &status, today);
         out.push(EnvelopeStatus { goal, ..status });
@@ -194,76 +227,30 @@ pub fn compute_envelope_status(
     Ok(out)
 }
 
-/// Columnar `PackedLedger` twin of `compute_envelope_status`.
-pub fn compute_envelope_status_from_ledger(
-    ledger: &PackedLedger,
-    config: &GleanConfig,
-    year: i32,
-    month: u32,
-) -> Vec<EnvelopeStatus> {
-    if config.envelopes.is_empty() {
-        return Vec::new();
-    }
-    let earliest = earliest_allocation_month(config);
-    let today = chrono::Local::now().date_naive();
-    let target = (year, month);
-    let walk_months: Vec<(i32, u32)> = match earliest {
-        Some(e) if e <= target => month_range_inclusive(e, target),
-        _ => vec![target],
-    };
-
-    let mut out = Vec::with_capacity(config.envelopes.len());
-    for env in &config.envelopes {
-        let spending = spending_for_envelope_monthly_ledger(ledger, &env.accounts, &walk_months);
-        let allocated = allocation_for(env, config, year, month);
-        let spent = spending
-            .get(&format_month_key(year, month))
-            .copied()
-            .unwrap_or(Decimal::ZERO);
-        let carryover = carryover_from_maps(env, config, target, earliest, &spending);
-        let available = allocated + carryover - spent;
-        let status = EnvelopeStatus {
-            name: env.name.clone(),
-            accounts: env.accounts.clone(),
-            allocated,
-            spent,
-            carryover,
-            available,
-            rollover: env.rollover,
+/// The envelopes pay fills and spends itself for `year`-`month`: one per
+/// account a paycheck put money into before it reached the budget (a tax, a
+/// 401k), allocated and spent the same amount, so never overspent. Empty
+/// for a household that books only net deposits.
+pub fn compute_pay_envelopes(conn: &Connection, year: i32, month: u32) -> Result<Vec<EnvelopeStatus>> {
+    let Some(from) = NaiveDate::from_ymd_opt(year, month, 1) else { return Ok(Vec::new()) };
+    let (ny, nm) = next_month(year, month);
+    let to = NaiveDate::from_ymd_opt(ny, nm, 1).and_then(|d| d.pred_opt()).unwrap_or(from);
+    let withheld = crate::analytics::basis::withheld_from_pay(conn, from, to)?;
+    Ok(withheld
+        .into_values()
+        .flat_map(|by| by.into_iter())
+        .map(|(account, amount)| EnvelopeStatus {
+            name: format!("From pay: {}", account.split(':').skip(1).collect::<Vec<_>>().join(" · ")),
+            accounts: vec![account],
+            allocated: amount,
+            spent: amount,
+            carryover: Decimal::ZERO,
+            available: Decimal::ZERO,
+            rollover: false,
             goal: None,
-        };
-        let goal = compute_goal_status(env, &status, today);
-        out.push(EnvelopeStatus { goal, ..status });
-    }
-    out
-}
-
-fn spending_for_envelope_monthly_ledger(
-    ledger: &PackedLedger,
-    prefixes: &[String],
-    months: &[(i32, u32)],
-) -> HashMap<String, Decimal> {
-    if months.is_empty() || prefixes.is_empty() {
-        let mut empty = HashMap::with_capacity(months.len());
-        for (y, m) in months { empty.insert(format_month_key(*y, *m), Decimal::ZERO); }
-        return empty;
-    }
-    let (fy, fm) = months[0];
-    let (ly, lm) = *months.last().unwrap();
-    let date_from = chrono::NaiveDate::from_ymd_opt(fy, fm, 1)
-        .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
-    let (nly, nlm) = if lm == 12 { (ly + 1, 1) } else { (ly, lm + 1) };
-    let date_to = chrono::NaiveDate::from_ymd_opt(nly, nlm, 1)
-        .and_then(|d| d.pred_opt())
-        .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(1970, 12, 31).unwrap());
-
-    let raw = ledger.sum_postings_by_prefix_monthly(prefixes, date_from, date_to);
-    let mut out = HashMap::with_capacity(months.len());
-    for (y, m) in months {
-        let key = format_month_key(*y, *m);
-        out.insert(key.clone(), raw.get(&key).copied().unwrap_or(Decimal::ZERO));
-    }
-    out
+            auto: true,
+        })
+        .collect())
 }
 
 /// Fetch spending bucketed by month for an envelope's bound accounts, over
@@ -288,7 +275,8 @@ fn spending_for_envelope_monthly(
         .and_then(|d| d.pred_opt())
         .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(1970, 12, 31).unwrap());
 
-    let raw = queries::sum_postings_by_prefix_monthly(conn, prefixes, date_from, date_to)?;
+    // Envelopes hold money you have: As paid, always (see `basis`).
+    let raw = super::basis::paid_by_prefix_monthly(conn, prefixes, date_from, date_to, false)?;
     let mut out = HashMap::with_capacity(months.len());
     for (y, m) in months {
         let key = format_month_key(*y, *m);
@@ -298,21 +286,25 @@ fn spending_for_envelope_monthly(
 }
 
 /// Carryover via a pure fold over the pre-computed spending map + config.
-/// For each month earliest..<target>, accumulate `prev_carry + alloc - spent`
+/// For each month anchor..<target>, accumulate `prev_carry + alloc - spent`
 /// and clamp to zero (YNAB-classic: overspend does not carry negative).
+///
+/// `anchor` is the envelope's own first month (see `envelope_anchor_month`).
+/// `None` means the envelope has neither an allocation key nor a posting
+/// anywhere in the journal, so there is no history to roll forward.
 fn carryover_from_maps(
     env: &Envelope,
     config: &GleanConfig,
     target: (i32, u32),
-    earliest: Option<(i32, u32)>,
+    anchor: Option<(i32, u32)>,
     spending: &HashMap<String, Decimal>,
 ) -> Decimal {
     if !env.rollover { return Decimal::ZERO; }
-    let Some(start) = earliest else { return Decimal::ZERO; };
+    let Some(start) = anchor else { return Decimal::ZERO; };
     if target <= start { return Decimal::ZERO; }
 
     let mut carry = Decimal::ZERO;
-    // Iterate earliest .. target (exclusive of target) — carryover is the
+    // Iterate anchor .. target (exclusive of target) — carryover is the
     // rolled-forward surplus BEFORE target's own allocation/spend.
     let mut cur = start;
     while cur < target {
@@ -389,32 +381,46 @@ pub fn compute_goal_status(
                 remaining
             };
 
-            // On-track if progress meets the expected fraction of time elapsed.
-            // Expected = 1 - months_remaining / total_months, rough approx.
-            // An overdue goal is by definition not on track unless already met.
-            // Met goals satisfy on_track trivially; overdue unmet goals never do.
-            // Otherwise we're lenient — any positive progress counts as on_track.
-            let expected = if progress >= Decimal::ONE || is_overdue {
-                Decimal::ONE
-            } else {
-                Decimal::ZERO
-            };
+            // A met goal is on track whatever the date; an overdue unmet goal
+            // never is. Otherwise we're lenient — any positive progress counts.
+            //
+            // Report `C:C-17`: the lenient branch used to set `expected = ZERO`
+            // and test `progress >= expected`, which is true at **zero**, so
+            // every unmet, not-yet-overdue goal reported `on_track = true` and
+            // the flag carried no information until the deadline passed. The
+            // comment above it described a pace check against the fraction of
+            // time elapsed that was never implemented and is not computable
+            // from an `EnvelopeGoal`, which carries no start date; see the
+            // follow-up `C:C-17b`.
+            //
+            // The alternative the report sanctions is written there as
+            // `progress > ZERO || is_met`. The `!is_overdue` term is a
+            // deliberate addition: without it an overdue, part-funded goal
+            // would start reporting `on_track = true`, which is both a change
+            // to behaviour this bug is not about and a contradiction of the
+            // line above. A port should mirror THIS expression.
+            let is_met = progress >= Decimal::ONE;
             Some(EnvelopeGoalStatus {
                 kind:             goal.kind.clone(),
                 amount,
                 progress,
-                on_track:         progress >= expected,
+                on_track:         is_met || (!is_overdue && progress > Decimal::ZERO),
                 needed_per_month: Some(needed_per_month),
                 target_date:      goal.target_date.clone(),
                 is_overdue,
             })
         }
-        "monthly_funding" => {
+        // Report `C:C-13`: accept both spellings and emit the canonical label,
+        // exactly as `build_goal_progress` does. This arm used to match only
+        // `"monthly_funding"`, so a config that used the documented
+        // `"monthly_refill"` got `goal: null` on the Budget screen's envelope
+        // card while the Goals screen showed the goal in full.
+        "monthly_refill" | "monthly_funding" => {
             let progress = clamp_01(if amount > Decimal::ZERO {
                 status.allocated / amount
             } else { Decimal::ZERO });
             Some(EnvelopeGoalStatus {
-                kind:             goal.kind.clone(),
+                kind:             "monthly_refill".to_string(),
                 amount,
                 progress,
                 on_track:         progress >= Decimal::ONE,
@@ -424,6 +430,23 @@ pub fn compute_goal_status(
             })
         }
         _ => None, // Unknown kind — forward-compatible no-op.
+    }
+}
+
+/// `min(today, last day of (year, month))`.
+///
+/// The wall-clock entry point evaluates goals at the end of the month it was
+/// asked about, so a month already in the past is judged on its own terms
+/// rather than on today's. A month still in the future stays at `today` —
+/// glean cannot know a future month's arithmetic, and the Budget screen showing
+/// today's deadline figures when you browse forward is the honest reading
+/// (report `C:C-06`).
+fn clamp_to_month_end(today: NaiveDate, year: i32, month: u32) -> NaiveDate {
+    let (ny, nm) = next_month(year, month);
+    let end = NaiveDate::from_ymd_opt(ny, nm, 1).and_then(|d| d.pred_opt());
+    match end {
+        Some(e) if e < today => e,
+        _ => today,
     }
 }
 
@@ -447,13 +470,45 @@ fn allocation_for(env: &Envelope, config: &GleanConfig, year: i32, month: u32) -
     Decimal::from_str(&env.default_monthly).unwrap_or(Decimal::ZERO)
 }
 
-/// Earliest `(year, month)` present in `[envelope_allocations.*]`, or None.
-fn earliest_allocation_month(config: &GleanConfig) -> Option<(i32, u32)> {
+/// The month `env`'s rollover walk starts from: the earlier of its first
+/// `[envelope_allocations."YYYY-MM"]` entry and the first month any of its
+/// bound accounts has a posting. `None` when it has neither.
+///
+/// Report `C:C-05`: this used to be `earliest_allocation_month(config)` — the
+/// earliest key in the *whole config*, for every envelope alike. That broke
+/// rollover in both directions. A household that sets `default_monthly` and
+/// never writes a per-month allocation has no key at all, so `earliest` was
+/// `None` and every `rollover = true` envelope reported `carryover = 0`
+/// forever — the feature the flag names, silently doing nothing for the config
+/// shape a household is most likely to write. And because the anchor was
+/// global, an envelope added later accrued phantom `default_monthly` carryover
+/// for months before it existed. Anchoring per envelope closes both halves;
+/// anchoring globally to "earliest month with spending" would close only the
+/// first.
+fn envelope_anchor_month(
+    conn: &Connection,
+    env: &Envelope,
+    config: &GleanConfig,
+) -> Result<Option<(i32, u32)>> {
+    let by_allocation = earliest_allocation_month_for(env, config);
+    let by_spending = queries::earliest_posting_month_by_prefix(conn, &env.accounts)?
+        .as_deref()
+        .and_then(parse_month_key);
+    Ok(match (by_allocation, by_spending) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
+}
+
+/// Earliest `(year, month)` whose `[envelope_allocations."YYYY-MM"]` table
+/// names `env`, or None. Keyed on the envelope, not on the table's existence.
+fn earliest_allocation_month_for(env: &Envelope, config: &GleanConfig) -> Option<(i32, u32)> {
     config
         .envelope_allocations
         .allocations
-        .keys()
-        .filter_map(|s| parse_month_key(s))
+        .iter()
+        .filter(|(_, per_envelope)| per_envelope.contains_key(&env.name))
+        .filter_map(|(month, _)| parse_month_key(month))
         .min()
 }
 
@@ -515,7 +570,7 @@ pub fn compute_goal_progress(
     use chrono::Datelike;
     let year  = today.year();
     let month = today.month();
-    let statuses = compute_envelope_status(conn, config, year, month)?;
+    let statuses = compute_envelope_status_as_of(conn, config, year, month, today)?;
 
     let mut out = Vec::with_capacity(statuses.len());
     for (env, st) in config.envelopes.iter().zip(statuses.iter()) {
@@ -524,23 +579,6 @@ pub fn compute_goal_progress(
         }
     }
     Ok(out)
-}
-
-/// Columnar `PackedLedger` twin of `compute_goal_progress`.
-pub fn compute_goal_progress_from_ledger(
-    ledger: &PackedLedger,
-    config: &GleanConfig,
-    today: NaiveDate,
-) -> Vec<GoalProgress> {
-    use chrono::Datelike;
-    let statuses = compute_envelope_status_from_ledger(ledger, config, today.year(), today.month());
-    let mut out = Vec::with_capacity(statuses.len());
-    for (env, st) in config.envelopes.iter().zip(statuses.iter()) {
-        if let Some(gp) = build_goal_progress(env, st, today) {
-            out.push(gp);
-        }
-    }
-    out
 }
 
 /// Build a single `GoalProgress` entry from an envelope + its computed

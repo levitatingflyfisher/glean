@@ -379,3 +379,83 @@ fn upcoming_recurrences_surfaces_configured_rules() {
     );
     assert!(got.iter().all(|o| o.rule_name == "Streamco"));
 }
+
+// ── A-STORE-1b: materialising into a journal that does not end in `\n` ──────
+
+/// `append_to_journal` concatenated the new transaction onto whatever was
+/// already in the file with no separator handling, so a month journal whose
+/// last byte was not a newline had the recurrence header glued onto its last
+/// posting: `    equity:opening  -$100.002026-03-05 ! Netflix`. The file then
+/// parsed nowhere — not in glean, not in hledger — and every later command in
+/// that data directory failed. Same class as `A:A-STORE-1` (the importer's
+/// append, fixed in `importer/writer.rs`); report id `A:A-STORE-1b`.
+#[test]
+fn a_store_1b_materialize_into_a_journal_without_a_trailing_newline() {
+    let dir = setup_store_dir();
+    let journal_path = dir.path().join("2026").join("03-march.journal");
+    fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+    // Hand-authored month journal whose last byte is NOT a newline.
+    let existing = "2026-03-01 * Opening Balance\n    \
+; glean-id: 99999999-9999-4999-b999-999999999999\n    \
+assets:checking                              $100.00\n    \
+equity:opening                              -$100.00";
+    fs::write(&journal_path, existing).unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    store.add_recurrence(monthly_rule("Netflix")).unwrap();
+    let id = store.materialize_recurrence("Netflix", d("2026-03-05")).unwrap();
+
+    let text = fs::read_to_string(&journal_path).unwrap();
+    assert!(
+        text.contains("    equity:opening                              -$100.00\n"),
+        "the pre-existing posting must survive intact:\n{text}"
+    );
+    assert!(
+        text.contains("\n\n2026-03-05 ! Netflix"),
+        "the new transaction starts its own block, one blank line down:\n{text}"
+    );
+
+    // The real proof: reopen the directory and see both transactions.
+    let reopened = GleanStore::from_dir(dir.path()).unwrap();
+    let all = reopened.export_transactions(Some(2026), Some(3)).unwrap();
+    assert_eq!(all.len(), 2, "both transactions must re-parse:\n{text}");
+    assert!(all.iter().any(|t| t.id == id), "the materialized transaction is one of them");
+}
+
+// ── C-14: an unparseable end_date must fail closed ─────────────────────────
+
+#[test]
+fn c_14_an_unparseable_end_date_yields_no_occurrences() {
+    // Report C:C-14. `Err(_) => horizon` treated a typo'd month as "no end", so
+    // a rule glean's own validator rejects fired forever — and
+    // `materialize_recurrence` would have written those phantom occurrences into
+    // the journal. An unparseable `start_date` already yields nothing; the two
+    // branches now agree.
+    let mut rule = monthly_rule("Netflix");
+    rule.end_date = Some("2026-13-01".into());
+
+    assert!(
+        rule.validate().is_err(),
+        "precondition: glean's own validator rejects this rule"
+    );
+    assert_eq!(
+        next_occurrences(&rule, d("2026-12-31")),
+        Vec::<NaiveDate>::new(),
+        "an unparseable end_date must yield no occurrences, not run forever"
+    );
+    assert!(
+        upcoming(std::slice::from_ref(&rule), d("2026-03-01"), 60).is_empty(),
+        "and nothing must reach the upcoming window either"
+    );
+}
+
+#[test]
+fn c_14_a_valid_end_date_still_bounds_the_rule() {
+    // Control: the correctly-ended rule keeps behaving as before.
+    let mut rule = monthly_rule("Netflix");
+    rule.end_date = Some("2026-02-28".into());
+    assert_eq!(
+        next_occurrences(&rule, d("2026-12-31")),
+        vec![d("2026-01-05"), d("2026-02-05")]
+    );
+}

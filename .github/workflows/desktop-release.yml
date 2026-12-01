@@ -54,11 +54,21 @@ jobs:
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install frontend deps
         working-directory: crates/glean-app
         run: npm install
+
+      # Nothing the app ships may load from another origin (fonts are
+      # bundled; see src/fonts.css). Build the frontend, then run the guard
+      # over the built dist/ as well as the sources — a release that would
+      # fetch from a CDN fails here instead of shipping.
+      - name: No remote resources in the built frontend
+        working-directory: crates/glean-app
+        run: |
+          npm run build
+          npx vitest run src/__tests__/no-remote-assets.test.ts
 
       - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:

@@ -74,8 +74,14 @@ fn render_card(f: &mut Frame, app: &App, area: Rect) {
         ]));
     }
 
+    lines.push(Line::from(vec![
+        Span::styled("Amount: ", Style::default().fg(DIM)),
+        Span::styled(crate::tui::app::fmt_household(&tx.household()), Style::default().fg(FG)),
+        Span::styled("  (money in +, money out −)", Style::default().fg(DIM)),
+    ]));
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("Postings:", Style::default().fg(DIM))));
+    // The legs themselves, as the journal holds them (double-entry signs).
+    lines.push(Line::from(Span::styled("Postings (as in the journal):", Style::default().fg(DIM))));
 
     for posting in &tx.postings {
         let auto_tag = if tx.auto_categorized && posting.account.ends_with(":uncategorized") {

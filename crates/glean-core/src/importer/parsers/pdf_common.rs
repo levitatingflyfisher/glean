@@ -24,6 +24,7 @@ use std::str::FromStr;
 pub fn parse_mmddyyyy_layout_text(
     text: &str,
     negate_amount: bool,
+    institution: &str,
 ) -> Result<Vec<ImportRecord>> {
     // Compile once per call — the regex is simple and this is batch-import
     // scale; optimizing further would require a `once_cell::Lazy` and is
@@ -50,7 +51,27 @@ pub fn parse_mmddyyyy_layout_text(
             ))?;
         let amount = if negate_amount { -parsed } else { parsed };
 
-        records.push(ImportRecord { date, payee, amount, raw_row: row_num });
+        records.push(ImportRecord { date, payee, amount, raw_row: row_num, source_line: row_num, notes: None });
+    }
+
+    // A statement that plainly *has* transaction rows and yielded none of them
+    // is a parse failure, not an empty statement (report `B:B-06`). A single
+    // unexpected character in the amount column — a "$" the pattern does not
+    // allow — used to drop every row in the file while the import reported
+    // "0 new" and exited 0. The probe is deliberately loose: anything opening
+    // with MM/DD is a row the user can see, so failing to read it is our
+    // problem to report, not theirs to notice.
+    if records.is_empty() && looks_like_a_transaction_row(text) {
+        return Err(GleanError::CsvError(format!(
+            "no transaction rows matched the {institution} layout"
+        )));
     }
     Ok(records)
+}
+
+/// True when at least one line opens with `MM/DD`, whatever follows it.
+pub(super) fn looks_like_a_transaction_row(text: &str) -> bool {
+    let probe = Regex::new(r"(?m)^[ \t]*\d{2}/\d{2}")
+        .expect("pdf_common probe regex must compile");
+    probe.is_match(text)
 }

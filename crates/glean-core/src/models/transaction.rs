@@ -34,16 +34,35 @@ pub struct Posting {
 }
 
 impl Transaction {
+    /// The net of this transaction's legs on `account` — what it changed that
+    /// one account by. The import preview reads a row this way, from the
+    /// statement's own account; lists read it household-wide with
+    /// [`crate::household::HouseholdAmount`]. The two agree except for a
+    /// transfer, which moves one account but not the household.
+    pub fn amount_on(&self, account: &str) -> Decimal {
+        self.postings.iter().filter(|p| p.account == account).map(|p| p.amount).sum()
+    }
+
+    /// The household-side reading — see [`crate::household`].
+    pub fn household(&self) -> crate::household::HouseholdAmount {
+        crate::household::HouseholdAmount::of(self)
+    }
+
     /// Shared search predicate used by every surface (GUI/TUI/CLI) so they
     /// filter identically. Case-insensitive substring match against the
-    /// payee, any posting account, any posting amount, or any tag. An empty
-    /// query matches everything.
+    /// payee, the note (`glean-notes`), any posting account, any posting
+    /// amount, or any tag. Folding is Rust's Unicode `to_lowercase` — the
+    /// `glean_fold` the scope's payee filter uses — so "zürich" finds
+    /// "ZÜRICH"; accents still matter. An empty query matches everything.
     pub fn matches_query(&self, query: &str) -> bool {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return true;
         }
         if self.payee.to_lowercase().contains(&q) {
+            return true;
+        }
+        if self.notes.as_deref().is_some_and(|n| n.to_lowercase().contains(&q)) {
             return true;
         }
         self.postings.iter().any(|p| {

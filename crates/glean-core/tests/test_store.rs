@@ -1,5 +1,5 @@
 use glean_core::error::GleanError;
-use glean_core::store::GleanStore;
+use glean_core::store::{ConfigPatch, GleanStore};
 use chrono::NaiveDate;
 use rust_decimal_macros::dec;
 use std::fs;
@@ -1143,4 +1143,366 @@ fn set_notes_trims_so_cache_and_journal_agree() {
     assert_eq!(live.as_deref(), Some("padded memo"), "live cache must be trimmed");
     assert_eq!(reparsed.as_deref(), Some("padded memo"), "reparse must be trimmed");
     assert_eq!(live, reparsed, "cache and journal must agree");
+}
+
+// ── A:A-STORE-1 — appending to a journal that does not end in a newline ────────
+
+#[test]
+fn a_store_1_add_transaction_to_journal_without_trailing_newline() {
+    // Report A:A-STORE-1: the importer's writer used `OpenOptions::append` with
+    // no separator handling, so a journal whose last byte is not `\n` (a
+    // hand-edited file, a truncated copy) had the new transaction's header line
+    // glued onto the previous posting: `…  -$50.002026-01-20 ! Coffee`. Every
+    // later glean command in that directory then failed to parse the file.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+    fs::create_dir_all(dir.path().join("2026")).unwrap();
+    let journal = dir.path().join("2026").join("01-january.journal");
+    // Note the missing final newline — this is the whole repro.
+    fs::write(
+        &journal,
+        "2026-01-10 * Rent\n    ; glean-id: 33333333-3333-4333-b333-333333333333\n    expenses:rent                                  $50.00\n    assets:checking:chase                         -$50.00",
+    )
+    .unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    store
+        .add_transaction(
+            NaiveDate::from_ymd_opt(2026, 1, 20).unwrap(),
+            "Coffee",
+            dec!(4.50),
+            "assets:checking:chase",
+            "expenses:food",
+            None,
+        )
+        .unwrap();
+
+    let text = fs::read_to_string(&journal).unwrap();
+    assert!(
+        !text.contains("-$50.002026-01-20"),
+        "the new header line was glued onto the previous posting:\n{text}"
+    );
+
+    // Reopen from disk so the journal is actually re-parsed.
+    let store2 = GleanStore::from_dir(dir.path()).unwrap();
+    let jan = store2.export_transactions(Some(2026), Some(1)).unwrap();
+    assert_eq!(
+        jan.len(),
+        2,
+        "both the pre-existing and the new transaction must survive the append; got {}",
+        jan.len()
+    );
+}
+
+// ── A:A-STORE-4 — a directory named `*.journal` bricked the data dir ──────────
+//
+// `collect_journal_files` / `collect_account_files` filtered on the entry's
+// *name* only, so a directory whose name ends in `.journal` was handed to
+// `parse_journal_file` and every command in that data dir died with
+// "IO error: Is a directory (os error 21)" — no path, nothing to act on.
+
+#[test]
+fn a_store_4_directory_named_journal_is_not_parsed() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+    fs::create_dir_all(dir.path().join("2026")).unwrap();
+    fs::write(dir.path().join("2026").join("03-march.journal"), OBSERVED_JOURNAL).unwrap();
+
+    // The thing a user creates when archiving: a directory, not a file.
+    fs::create_dir_all(dir.path().join("2026").join("archive.journal")).unwrap();
+
+    let store = GleanStore::from_dir(dir.path())
+        .expect("a directory named *.journal must be skipped, not parsed");
+    let txns = store.export_transactions(Some(2026), Some(3)).unwrap();
+    assert_eq!(txns.len(), 1, "the real journal must still be read");
+}
+
+#[test]
+fn a_store_4_directory_named_accounts_journal_is_not_parsed() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+    fs::create_dir_all(dir.path().join("2026")).unwrap();
+    fs::create_dir_all(dir.path().join("2026").join("accounts.journal")).unwrap();
+
+    let store = GleanStore::from_dir(dir.path())
+        .expect("a directory named accounts.journal must be skipped, not parsed");
+    let accounts = store.list_accounts().unwrap();
+    assert!(accounts.iter().any(|a| a == "assets:checking:chase"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_store_4_symlinked_journal_is_still_collected() {
+    // Guards the fix against over-correction: `WalkDir` does not follow links,
+    // so `file_type()` on a symlinked journal reports `is_symlink()`, and a
+    // filter written as `is_file()` would silently drop it. `fs_util` was taught
+    // to write through symlinks (A:A-FSUTIL-1); the read path must match.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+
+    let real = dir.path().join("real-march.txt");
+    fs::write(&real, OBSERVED_JOURNAL).unwrap();
+    fs::create_dir_all(dir.path().join("2026")).unwrap();
+    std::os::unix::fs::symlink(&real, dir.path().join("2026").join("03-march.journal")).unwrap();
+
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    let txns = store.export_transactions(Some(2026), Some(3)).unwrap();
+    assert_eq!(txns.len(), 1, "a symlinked journal must still be read");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_store_4_symlink_to_a_directory_named_journal_is_skipped() {
+    // The hole the first A:A-STORE-4 fix left open. `WalkDir` does not follow
+    // symlinks, so `DirEntry::file_type()` on a link pointing at a directory
+    // reports `is_symlink()` — `is_dir()` is false and the entry sailed
+    // straight through the guard into `parse_journal_file`, which died with
+    // the original `IO error: Is a directory`. The predicate has to stat the
+    // *target*, not the link.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+    fs::create_dir_all(dir.path().join("2026")).unwrap();
+    fs::write(dir.path().join("2026").join("03-march.journal"), OBSERVED_JOURNAL).unwrap();
+
+    // An archive folder somewhere else, reached through a link that happens to
+    // be named like a journal — what a "keep the old years out of the way"
+    // shuffle leaves behind.
+    let archive = dir.path().join("archive");
+    fs::create_dir_all(&archive).unwrap();
+    std::os::unix::fs::symlink(&archive, dir.path().join("2026").join("old.journal")).unwrap();
+
+    let store = GleanStore::from_dir(dir.path())
+        .expect("a symlink to a directory named *.journal must be skipped, not parsed");
+    let txns = store.export_transactions(Some(2026), Some(3)).unwrap();
+    assert_eq!(txns.len(), 1, "the real journal must still be read");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_store_4_symlink_to_a_directory_named_accounts_journal_is_skipped() {
+    // Same hole in the second collector — `collect_account_files` matches on
+    // the name alone, so a link named `accounts.journal` pointing at a folder
+    // reached `parse_journal_file` the same way.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+    fs::create_dir_all(dir.path().join("2026")).unwrap();
+
+    let archive = dir.path().join("archive-accounts");
+    fs::create_dir_all(&archive).unwrap();
+    std::os::unix::fs::symlink(
+        &archive,
+        dir.path().join("2026").join("accounts.journal"),
+    ).unwrap();
+
+    let store = GleanStore::from_dir(dir.path())
+        .expect("a symlink to a directory named accounts.journal must be skipped, not parsed");
+    let accounts = store.list_accounts().unwrap();
+    assert!(accounts.iter().any(|a| a == "assets:checking:chase"));
+}
+
+// ── A-PARSER-1: the store surfaces the double-elided rejection ──────────────
+
+/// A transaction with two amount-less postings is ambiguous; the parser now
+/// refuses it the way hledger does. This is the user-facing half: the refusal
+/// must reach `GleanStore::from_dir` — the one entry point every command goes
+/// through — carrying the journal that needs editing, not be swallowed into a
+/// quietly wrong balance.
+#[test]
+fn a_parser_1_store_surfaces_the_double_elided_rejection() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(
+        dir.path().join("march.journal"),
+        "2026-03-05 * Split Grocery Run\n\
+         \x20   ; glean-id: 33333333-3333-4333-8333-333333333333\n\
+         \x20   expenses:food:groceries                         $50.00\n\
+         \x20   assets:checking:chase                          -$30.00\n\
+         \x20   assets:cash\n\
+         \x20   liabilities:credit:amex\n",
+    )
+    .unwrap();
+
+    let err = match GleanStore::from_dir(dir.path()) {
+        Ok(_) => panic!("from_dir must refuse a transaction with two amount-less postings"),
+        Err(e) => e,
+    };
+    let rendered = err.to_string();
+    assert!(
+        matches!(err, GleanError::ParseError { .. }),
+        "expected a ParseError, got {rendered}"
+    );
+    assert!(
+        rendered.contains("march.journal"),
+        "the error must name the journal to edit; got {rendered}"
+    );
+    assert!(
+        rendered.contains("more than one posting with no amount"),
+        "the error must say what is wrong; got {rendered}"
+    );
+}
+
+// ── Report `A:A-STORE-3b` — update_config wrote glean.toml before it checked it ──
+//
+// `update_config` patched the file, then re-parsed it. Anything the load path
+// refuses therefore reached disk first: the app could write a `glean.toml` its
+// own next `from_dir` will not open, and the only way back was a text editor.
+// `A:A-STORE-3b` flagged it for `[currency] base`, `B:B-08` for a rule with an
+// empty `payee_contains`, and `B:B-03` for an `[import.accounts]` value off the
+// balance sheet — one hole, three ways in. The patched config is now built in
+// memory and put through the whole load-time validator set before a byte is
+// written; on rejection the file and `get_config()` are both untouched.
+
+/// A store on a fresh temp dir carrying `minimal_toml()`, plus the bytes of its
+/// `glean.toml` as they stand before the patch under test.
+fn store_for_config_write() -> (tempfile::TempDir, GleanStore, Vec<u8>) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    fs::write(dir.path().join("accounts.journal"), DECLARED_ACCOUNTS_JOURNAL).unwrap();
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    let before = fs::read(dir.path().join("glean.toml")).unwrap();
+    (dir, store, before)
+}
+
+/// The file must be byte-identical, the in-memory config must not have moved,
+/// and the directory must still open — three separate ways to be bricked.
+fn assert_config_untouched(dir: &tempfile::TempDir, store: &GleanStore, before: &[u8]) {
+    let after = fs::read(dir.path().join("glean.toml")).unwrap();
+    assert_eq!(
+        after,
+        before,
+        "a rejected patch must not reach disk; glean.toml is now:\n{}",
+        String::from_utf8_lossy(&after),
+    );
+    assert_eq!(store.get_config().currency.base, "USD", "in-memory config moved too");
+    assert!(store.get_config().rules.is_empty(), "in-memory rules moved too");
+    assert!(store.get_config().import.accounts.is_empty(), "in-memory import accounts moved too");
+    GleanStore::from_dir(dir.path()).expect("the directory must still open after a rejected patch");
+}
+
+#[test]
+fn a_store_3b_update_config_rejects_an_unsupported_currency_base_before_writing() {
+    let (dir, mut store, before) = store_for_config_write();
+
+    let err = store
+        .update_config(&ConfigPatch {
+            currency_base: Some("EUR".to_string()),
+            ..Default::default()
+        })
+        .expect_err("a base currency glean cannot record must not be written");
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains("EUR") && msg.contains("USD"),
+        "the error must name the rejected currency and the one glean supports; got {msg:?}"
+    );
+    assert_config_untouched(&dir, &store, &before);
+}
+
+#[test]
+fn a_store_3b_update_config_rejects_an_empty_payee_contains_before_writing() {
+    use glean_core::models::config::CategorizationRule;
+    let (dir, mut store, before) = store_for_config_write();
+
+    let err = store
+        .update_config(&ConfigPatch {
+            rules: Some(vec![CategorizationRule {
+                payee_contains: Some(String::new()),
+                payee_regex:    None,
+                account:        "expenses:swept:everything".to_string(),
+                direction:      None,
+            }]),
+            ..Default::default()
+        })
+        .expect_err("a rule that claims every transaction must not be written");
+
+    assert_eq!(
+        err.to_string(),
+        "Config error: Rule for 'expenses:swept:everything' has an empty payee_contains",
+    );
+    assert_config_untouched(&dir, &store, &before);
+}
+
+/// The same hole reached through the API the GUI actually calls: "categorize
+/// this payee" with an empty payee string.
+#[test]
+fn a_store_3b_add_categorization_rule_rejects_an_empty_payee_before_writing() {
+    let (dir, mut store, before) = store_for_config_write();
+
+    let err = store
+        .add_categorization_rule("", "expenses:swept:everything", None)
+        .expect_err("an empty payee must not be written as a catch-all rule");
+
+    assert_eq!(
+        err.to_string(),
+        "Config error: Rule for 'expenses:swept:everything' has an empty payee_contains",
+    );
+    assert_config_untouched(&dir, &store, &before);
+}
+
+#[test]
+fn a_store_3b_update_config_rejects_an_import_account_off_the_balance_sheet() {
+    let (dir, mut store, before) = store_for_config_write();
+    let mut accounts = std::collections::HashMap::new();
+    accounts.insert("chase-checking".to_string(), "expenses:groceries".to_string());
+
+    let err = store
+        .update_config(&ConfigPatch {
+            import_accounts: Some(accounts),
+            ..Default::default()
+        })
+        .expect_err("an institution mapped outside the balance sheet must not be written");
+
+    assert_eq!(
+        err.to_string(),
+        "Config error: Invalid account in [import.accounts] for 'chase-checking': \
+         'expenses:groceries' — institution accounts must be under 'assets:' or 'liabilities:'",
+    );
+    assert_config_untouched(&dir, &store, &before);
+}
+
+/// The control: a patch the load path accepts still lands on disk and in memory.
+#[test]
+fn a_store_3b_a_valid_patch_still_writes() {
+    let (dir, mut store, _before) = store_for_config_write();
+    let mut accounts = std::collections::HashMap::new();
+    accounts.insert("chase-checking".to_string(), "assets".to_string());
+
+    store
+        .update_config(&ConfigPatch {
+            tithing_rate:    Some(0.15),
+            import_accounts: Some(accounts),
+            ..Default::default()
+        })
+        .expect("a config the load path accepts must be written");
+
+    assert_eq!(store.get_config().tithing.rate, 0.15);
+    assert_eq!(
+        store.get_config().import.accounts.get("chase-checking").map(String::as_str),
+        Some("assets"),
+    );
+    let on_disk = fs::read_to_string(dir.path().join("glean.toml")).unwrap();
+    assert!(on_disk.contains("rate = 0.15"), "got:\n{on_disk}");
+    assert!(on_disk.contains("assets"), "got:\n{on_disk}");
+    GleanStore::from_dir(dir.path()).expect("what update_config writes, from_dir must open");
+}
+
+#[test]
+fn void_config_defaults_to_empty_and_round_trips() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    assert!(store.get_config().void.keep_precedence.is_empty());
+
+    fs::write(
+        dir.path().join("glean.toml"),
+        format!("{}\n[void]\nkeep_precedence = [\"assets:checking:x\"]\n", minimal_toml()),
+    ).unwrap();
+    let store = GleanStore::from_dir(dir.path()).unwrap();
+    assert_eq!(store.get_config().void.keep_precedence, vec!["assets:checking:x".to_string()]);
 }

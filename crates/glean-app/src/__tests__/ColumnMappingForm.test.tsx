@@ -33,13 +33,17 @@ const SAMPLE_PREVIEW: CsvPreview = {
 };
 
 const FAKE_RESULT: ImportPreviewDto = {
+  preview_token: 'tok-my-bank-1',
   institution_slug: 'my-bank',
   source_path: '/tmp/x.csv',
   new_count: 3,
   duplicate_count: 0,
-  journal_path: '/data/2026/03-march.journal',
+  journal_paths: ['/data/2026/03-march.journal'],
   statement_dest: '/data/../statements/20260301-my-bank.csv',
   new_transactions: [],
+  institution_account: 'assets:checking:my-bank',
+  statement_amounts: {},
+  statement_total: '0',
 };
 
 beforeEach(() => {

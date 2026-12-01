@@ -1,0 +1,2 @@
+Username,ID,Datetime,Type,Status,Note,From,To,Amount (total),Amount (tip),Amount (tax),Amount (fee),Funding Source,Destination,Beginning Balance,Ending Balance,Statement Period Venmo Fees,Terminal Location,Year to Date Venmo Fees,Disclaimer
+jdoe,113,2026-03-07T12:00:00,Payment,Complete,Comma soup,John Doe,Jane Smith,"- $5,0,0.00",,,,Venmo balance,,100.00,75.00,,,0.00,

@@ -10,6 +10,7 @@ pub mod pdf;
 pub mod column_preview;
 pub mod batches;
 pub mod amazon;
+pub mod paystub;
 
 pub use detector::Institution;
 pub use duplicates::DuplicateInfo;

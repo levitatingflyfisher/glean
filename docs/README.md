@@ -41,6 +41,9 @@ it in `docs/tutorials/`.
   envelope budgeting.
 - **[Build for Android](how-to/mobile.md)**: build the Tauri app as an APK, and
   where the journal lives on a phone.
+- **[Operate a household's ledger](how-to/operate-glean-as-an-agent.md)** — for
+  agents and helpers keeping a family's books with glean: what already exists,
+  the review loop, and the rules that protect the household's data.
 - Working *in* this repo (agents and contributors): **[AGENTS.md](../AGENTS.md)**.
 
 ## Reference
@@ -49,6 +52,13 @@ it in `docs/tutorials/`.
 - **[Data model](reference/data-model.md)** — the journal file format, Glean's
   `; glean-*` metadata comments, and the full `glean.toml` schema.
 - **[CLI reference](reference/cli.md)** — every `glean` subcommand and its flags.
+- **[Built-in institutions](reference/institutions.md)** — every statement read
+  out of the box, its `[import.accounts]` slug and default account, and the
+  Venmo specifics (both exports, which rows import, payee and notes).
+- **[Paystubs](reference/paystubs.md)** — the layouts read, what each line
+  books to, `[paystub]` config, and how the bank's deposit is voided.
+- **[Scope](reference/scope.md)** — how a view is narrowed to a tag, account,
+  payee or date range, and why net worth never is.
 - **[Feature status](reference/feature-status.md)** — what's shipped, what's a
   stub, per surface.
 - The public Rust API is the `glean_core::store::GleanStore` facade — see its
@@ -62,6 +72,8 @@ it in `docs/tutorials/`.
 - **[Architecture overview](architecture/OVERVIEW.md)** — the crates + diagrams.
 - **[Architecture Decision Records](adr/)** — why each load-bearing choice was made.
 - **[Personas](explanation/personas.md)**: who agents play when they test the UI, with scenarios.
+- **[Personas](explanation/personas.md)** — who agents play when they test the UI,
+  with scenarios marked fixed or open.
 - **[Concepts](concepts.md)** — double-entry, the journal as source of truth, the
   import pipeline, envelopes / TBB / Five Numbers, transfers and reimbursements.
 - **[Privacy model](privacy-model.md)** — exactly what does (and doesn't) leave

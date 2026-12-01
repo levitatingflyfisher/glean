@@ -159,3 +159,56 @@ fn resolve_conflict_still_resolves_a_found_conflict() {
     assert_eq!(fs::read_to_string(dir.path().join("accounts.journal")).unwrap(), "; conflict\n");
     assert!(store.conflict_files().is_empty());
 }
+
+// ── A:A-CONFLICT-1 — a conflict name with no extension after the marker ───────
+//
+// `original_of_conflict` used `Path::extension()`, i.e. the text after the LAST
+// dot of the whole name. For `notes.sync-conflict-20260324-123456-ABCDEF` the
+// "extension" is the marker itself, so the function returned the conflict path
+// back, and `resolve_conflict` then did `fs::copy(conflict, conflict)` (which
+// truncates) followed by `fs::remove_file(conflict)` — destroying a file it
+// never merged.
+
+#[test]
+fn a_conflict_1_extensionless_conflict_has_no_derivable_original() {
+    let conflict = Path::new("/home/user/.glean/data/notes.sync-conflict-20260324-123456-ABCDEF");
+    assert_eq!(
+        original_of_conflict(conflict),
+        None,
+        "a conflict name with nothing after the marker has no derivable original"
+    );
+}
+
+#[test]
+fn a_conflict_1_extension_is_taken_from_after_the_marker() {
+    // Multi-dot original: foo.tar.gz → foo.tar.sync-conflict-…-DEV.gz
+    let conflict = Path::new("/data/foo.tar.sync-conflict-20260324-123456-ABCDE.gz");
+    let original = original_of_conflict(conflict).unwrap();
+    assert_eq!(original.file_name().unwrap().to_str().unwrap(), "foo.tar.gz");
+}
+
+#[test]
+fn a_conflict_1_resolve_conflict_refuses_when_no_original_can_be_derived() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("glean.toml"), minimal_toml()).unwrap();
+
+    let conflict = dir.path().join("notes.sync-conflict-20260324-123456-ABCDEF");
+    fs::write(&conflict, "IMPORTANT NOTES\n").unwrap();
+
+    let mut store = GleanStore::from_dir(dir.path()).unwrap();
+    let err = store.resolve_conflict(&conflict, true);
+
+    assert!(
+        err.is_err(),
+        "resolve_conflict must refuse a conflict whose original cannot be derived"
+    );
+    assert!(
+        conflict.exists(),
+        "the conflict file must survive a refused resolve"
+    );
+    assert_eq!(
+        fs::read_to_string(&conflict).unwrap(),
+        "IMPORTANT NOTES\n",
+        "the conflict file's contents must be untouched"
+    );
+}

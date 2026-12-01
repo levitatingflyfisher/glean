@@ -6,13 +6,14 @@
 //! the import later. Format:
 //!
 //! ```jsonl
-//! {"batch_id":"...","committed_at":"2026-04-18T12:34:56Z","institution":"chase-checking","tx_count":27,"source_file":"/abs/path.csv","journal_files":["/abs/2026/04-april.journal"]}
+//! {"batch_id":"...","committed_at":"2026-04-18T12:34:56Z","institution":"chase-checking","tx_count":27,"source_file":"/abs/path.csv","journal_files":["2026/04-april.journal"]}
 //! ```
 //!
 //! The file is append-only. Undo removes the entry by rewriting the
 //! file with the matching line filtered out.
 
 use crate::error::{GleanError, Result};
+use crate::journal_rewriter::{is_header_line, strip_void_prefix, VOID_MARKER};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,12 @@ pub struct ImportBatchEntry {
     pub institution:   String,
     pub tx_count:      usize,
     pub source_file:   String,
+    /// Journal paths **relative to the journal dir**, so the record survives
+    /// the directory being moved, renamed or restored (report `B:B-24`), and
+    /// always **`/`-separated** so it survives being read on a different
+    /// platform than it was written on. `undo_import_batch` resolves them
+    /// against `GleanStore::journal_dir`; absolute paths written by older
+    /// versions still resolve.
     pub journal_files: Vec<String>,
 }
 
@@ -34,9 +41,13 @@ pub fn sidecar_path(journal_dir: &Path) -> PathBuf {
 }
 
 /// Append one batch entry to the sidecar (creates the `.glean/` dir and
-/// the file if missing). Best-effort: callers should not abort a commit
-/// on sidecar write failure — the batch tag on each transaction is the
-/// authoritative record and the UI can fall back to a journal scan.
+/// the file if missing).
+///
+/// Not best-effort: `import_commit_full` calls this *before* it writes the
+/// journal and propagates the error (report `B:B-07`). The sidecar is what
+/// `undo_import_batch` looks the batch up by, so an import whose sidecar entry
+/// cannot be written is an import that cannot be undone — better refused than
+/// silently unrecoverable.
 pub fn append_entry(journal_dir: &Path, entry: &ImportBatchEntry) -> Result<()> {
     let path = sidecar_path(journal_dir);
     if let Some(parent) = path.parent() {
@@ -114,26 +125,19 @@ pub fn find_entry(journal_dir: &Path, batch_id: &str) -> Result<Option<ImportBat
 }
 
 /// Remove every transaction bearing `; glean-import-batch: <batch_id>` from
-/// the given journal text. Returns `(new_text, removed_count)`.
+/// the given journal text — a live one, or one since voided. Returns
+/// `(new_text, removed_count)`.
 ///
-/// A transaction block is delimited by the header line (non-indented line
-/// starting with `YYYY-MM-DD`) and ends at the next blank line or EOF. If
-/// any line in the block contains the batch tag, the whole block plus the
-/// trailing blank line are dropped.
-/// True if `line` is a transaction header (`YYYY-MM-DD …`): a non-indented,
-/// non-comment, non-`account` line whose 5th and 8th bytes are the date dashes.
-fn is_header_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    !line.starts_with(' ')
-        && !line.starts_with('\t')
-        && !line.is_empty()
-        && !trimmed.starts_with(';')
-        && !trimmed.starts_with("account ")
-        && line.len() >= 10
-        && line.as_bytes()[4] == b'-'
-        && line.as_bytes()[7] == b'-'
-}
-
+/// A block starts at a live header (`is_header_line`) or a voided header (a
+/// `;`-prefixed line whose stripped form is a header line); a voided
+/// header's marker line, if the line directly above it is one, is part of
+/// the block and goes with it. From there the two block shapes end
+/// differently — a live block's contiguous run of indented, non-blank lines
+/// (matching `journal_rewriter::live_block_end`), a voided block's
+/// contiguous run of `;`-prefixed lines whose stripped form is indented and
+/// non-blank (matching `journal_rewriter::voided_block_end`) — because a
+/// column-0 line that ends one, such as an `account` directive or a
+/// trailing hand comment, does not always end the other the same way.
 pub fn strip_batch_from_journal_text(text: &str, batch_id: &str) -> (String, usize) {
     let needle = format!("; glean-import-batch: {}", batch_id);
     let lines: Vec<&str> = text.lines().collect();
@@ -142,26 +146,43 @@ pub fn strip_batch_from_journal_text(text: &str, batch_id: &str) -> (String, usi
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        if !is_header_line(line) {
+        let is_voided = line.starts_with(';') && is_header_line(strip_void_prefix(line));
+        if !is_header_line(line) && !is_voided {
             out.push(line);
             i += 1;
             continue;
         }
-        // Find the end of this block: the next blank line, the next transaction
-        // header, or EOF. hledger allows back-to-back transactions with no blank
-        // line, so a header must also terminate the block — otherwise an
-        // adjacent non-batch transaction is swallowed and deleted with it.
+        // A voided block's marker sits on the line already pushed to `out`;
+        // if this block turns out to match, that marker is popped with it.
+        let has_marker = is_voided && out.last().is_some_and(|l| l.starts_with(VOID_MARKER));
+
         let mut j = i + 1;
-        while j < lines.len()
-            && !lines[j].trim().is_empty()
-            && !is_header_line(lines[j])
-        {
-            j += 1;
+        if is_voided {
+            while j < lines.len() {
+                let l = lines[j];
+                if !l.starts_with(';') { break; }
+                let stripped = strip_void_prefix(l);
+                if stripped.trim().is_empty() { break; }
+                if !(stripped.starts_with(' ') || stripped.starts_with('\t')) { break; }
+                j += 1;
+            }
+        } else {
+            while j < lines.len()
+                && (lines[j].starts_with(' ') || lines[j].starts_with('\t'))
+                && !lines[j].trim().is_empty()
+            {
+                j += 1;
+            }
         }
+
         let block = &lines[i..j];
-        let matches = block.iter().any(|l| l.contains(&needle));
+        // `strip_void_prefix` on a live line (never `;`-prefixed) returns it
+        // unchanged, so this one check works for both block shapes: the
+        // needle is matched against the line's content, not its comment mark.
+        let matches = block.iter().any(|l| strip_void_prefix(l).contains(&needle));
         if matches {
             removed += 1;
+            if has_marker { out.pop(); }
             // Consume a single trailing blank separator if present; a header or
             // EOF is left for the next iteration to handle.
             i = if j < lines.len() && lines[j].trim().is_empty() {
@@ -186,6 +207,24 @@ pub fn strip_batch_from_journal_text(text: &str, batch_id: &str) -> (String, usi
         joined.push('\n');
     }
     (joined, removed)
+}
+
+/// Restore every deposit a paystub in `batch_id` voided: the voided blocks
+/// whose `glean-void` marker names the batch (see
+/// `importer::paystub::ledger::void_reason`). Returns `(new_text, restored)`;
+/// text with no such block comes back unchanged.
+pub fn unvoid_batch_deposits(text: &str, batch_id: &str, journal_path: &str) -> Result<(String, usize)> {
+    let needle = crate::importer::paystub::ledger::batch_marker_needle(batch_id);
+    let ids: Vec<uuid::Uuid> = crate::journal_rewriter::find_voided(text)
+        .into_iter()
+        .filter(|b| b.marker.as_ref().is_some_and(|m| m.reason.contains(&needle)))
+        .filter_map(|b| b.id)
+        .collect();
+    let mut out = text.to_string();
+    for id in &ids {
+        out = crate::journal_rewriter::unvoid_transaction(&out, *id, journal_path)?;
+    }
+    Ok((out, ids.len()))
 }
 
 #[cfg(test)]
@@ -214,6 +253,53 @@ mod strip_tests {
         assert!(
             !out.contains("BATCH1") && !out.contains("Imported"),
             "the batch transaction must be gone; got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn strip_batch_removes_a_voided_block_and_its_marker() {
+        let text = "\
+; glean-void: 2026-09-07 duplicate
+; 2026-03-05 ! Costco
+;     ; glean-id: 00000000-0000-4000-a000-000000000001
+;     ; glean-import-batch: batch-1
+;     expenses:uncategorized   $1.00
+;     liabilities:credit:amex  -$1.00
+
+2026-03-06 ! Keep Me
+    ; glean-id: 00000000-0000-4000-a000-000000000002
+    ; glean-import-batch: batch-2
+    expenses:uncategorized   $2.00
+    liabilities:credit:amex  -$2.00
+";
+        let (out, removed) = strip_batch_from_journal_text(text, "batch-1");
+        assert_eq!(removed, 1);
+        assert!(!out.contains("glean-void"), "marker must go with the block:\n{out}");
+        assert!(!out.contains("Costco"));
+        assert!(out.starts_with("2026-03-06 ! Keep Me\n"), "got:\n{out}");
+    }
+
+    #[test]
+    fn strip_batch_leaves_an_adjoining_account_directive_alone() {
+        // A batch transaction immediately followed (NO blank line) by an
+        // `account` directive and its own indented metadata line. The block
+        // being stripped is only the header's contiguous run of indented
+        // lines — the directive is column-0 and must stay untouched.
+        let text = "\
+2026-03-06 ! Batch Tx
+    ; glean-id: 00000000-0000-4000-a000-000000000002
+    ; glean-import-batch: batch-1
+    expenses:uncategorized   $2.00
+    liabilities:credit:amex  -$2.00
+account expenses:groceries
+    ; glean-type: expense
+";
+        let (out, removed) = strip_batch_from_journal_text(text, "batch-1");
+        assert_eq!(removed, 1);
+        assert!(!out.contains("Batch Tx"));
+        assert_eq!(
+            out, "account expenses:groceries\n    ; glean-type: expense\n",
+            "both directive lines must survive intact; got:\n{out}"
         );
     }
 }

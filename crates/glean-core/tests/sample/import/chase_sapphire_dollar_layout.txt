@@ -1,0 +1,11 @@
+Chase Sapphire Preferred
+
+Account Number: 4111 XXXX XXXX 1234
+
+                                               Account Activity
+
+Date          Merchant Name / Description                         Amount
+
+01/02/2026    AMAZON.COM                                          $47.83
+01/05/2026    WHOLE FOODS MARKET #123 AUSTIN TX                   $62.41
+01/10/2026    PAYMENT - THANK YOU                                -$500.00

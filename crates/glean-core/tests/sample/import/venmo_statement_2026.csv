@@ -1,0 +1,13 @@
+Account Statement - (@casey-example),,,,,,,,,,,,,,,,,,,,,
+Casey Example,,,,,,,,,,,,,,,,,,,,,
+,ID,Datetime,Type,Status,Note,From,To,Amount (total),Amount (tip),Amount (tax),Amount (fee),Tax Rate,Tax Exempt,Funding Source,Destination,Beginning Balance,Ending Balance,Statement Period Venmo Fees,Terminal Location,Year to Date Venmo Fees,Disclaimer
+,,,,,,,,,,,,,,,,$0.00,,,,,
+,4100000000000000001,2025-03-08T18:22:41,Payment,Complete,"Pizza night, extra cheese",Casey Example,Jordan Sample,- $25.00,,,,0,,Example Bank,,,,,Venmo,,
+,4100000000000000002,2025-03-10T09:05:12,Payment,Complete,Rent share,Riley Placeholder,Casey Example,"+ $1,200.00",,,,0,,,Venmo balance,,,,Venmo,,
+,4100000000000000003,2025-03-14T20:41:03,Charge,Complete,Concert tickets,Casey Example,Morgan Test,+ $18.50,,,,0,,,Venmo balance,,,,Venmo,,
+,4100000000000000004,2025-03-20T12:00:00,Standard Transfer,Issued,,,,- $500.00,,,,0,,Venmo balance,Example Bank,,,,Venmo,,
+,4100000000000000005,2025-03-22T08:30:00,Payment,Pending,Coffee,Casey Example,Jordan Sample,- $6.00,,,,0,,Venmo balance,,,,,Venmo,,
+,4100000000000000006,2025-03-23T08:30:00,Payment,Cancelled,Duplicate coffee,Casey Example,Jordan Sample,- $6.00,,,,0,,Venmo balance,,,,,Venmo,,
+,,,,,,,,,,,,,,,,,$718.50,,,,
+,,,,,,,,,,,,,,,,,,$0.00,,$0.00,
+,,,,,,,,,,,,,,,,,,,,,"In case of errors or questions about your electronic transfers, contact Venmo."

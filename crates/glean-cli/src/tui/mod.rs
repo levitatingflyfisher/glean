@@ -38,14 +38,25 @@ fn run_loop<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     app: &mut app::App,
 ) -> anyhow::Result<()> {
-    use crossterm::event::{self, Event};
+    use crossterm::event::{self, Event, KeyEventKind};
     use std::time::Duration;
 
+    // While idle, look for changes made elsewhere (the desktop app, `glean
+    // undo`) every couple of seconds — a cheap fingerprint, rebuilt only when
+    // something moved.
+    let mut last_check = std::time::Instant::now();
     loop {
         terminal.draw(|f| app.render(f))?;
+        if last_check.elapsed() >= Duration::from_secs(2) {
+            last_check = std::time::Instant::now();
+            app.refresh_if_stale()?;
+        }
         if event::poll(Duration::from_millis(100))? {
             if let Event::Key(key) = event::read()? {
-                if app.handle_key(key.code)? {
+                // Windows delivers press *and* release for every key; acting on
+                // both runs each command twice. Release is the one to drop —
+                // Repeat is a held key, which should still move the cursor.
+                if key.kind != KeyEventKind::Release && app.handle_key(key)? {
                     break;
                 }
             }

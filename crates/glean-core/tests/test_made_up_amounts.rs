@@ -106,7 +106,29 @@ fn scanned_files() -> Vec<(PathBuf, Scope)> {
     let mut docs = Vec::new();
     walk(&root.join("docs"), &|n| n.ends_with(".md"), &mut docs);
     files.extend(docs.into_iter().map(|f| (f, Scope::Prose)));
-    files
+    retain_git_visible(&root, files)
+}
+
+/// Keep only files git knows (tracked, or untracked but not ignored), so a
+/// git-ignored scratch folder such as `docs/superpowers/` is never scanned.
+/// Outside a git checkout (a source tarball) every file is kept.
+fn retain_git_visible(root: &Path, files: Vec<(PathBuf, Scope)>) -> Vec<(PathBuf, Scope)> {
+    let out = std::process::Command::new("git")
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .current_dir(root)
+        .output();
+    let Ok(out) = out else { return files };
+    if !out.status.success() {
+        return files;
+    }
+    let listed: std::collections::HashSet<PathBuf> = out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .filter_map(|rel| root.join(rel).canonicalize().ok())
+        .collect();
+    files.into_iter().filter(|(p, _)| p.canonicalize().is_ok_and(|c| listed.contains(&c))).collect()
 }
 
 /// Whether an amount, given in cents, is round.

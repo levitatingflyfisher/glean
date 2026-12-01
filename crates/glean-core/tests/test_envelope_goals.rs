@@ -557,3 +557,58 @@ goal = { kind = \"target_balance\", amount = \"100.00\" }
     let names: Vec<&str> = progs.iter().map(|g| g.envelope_name.as_str()).collect();
     assert_eq!(names, vec!["Good"], "malformed goal amounts are silently dropped");
 }
+
+// ── C-13: a `monthly_refill` goal was invisible in `EnvelopeStatus` ──────────
+
+/// `compute_goal_status` matched only `"monthly_funding"`, while
+/// `build_goal_progress` accepted `"monthly_refill" | "monthly_funding"` and
+/// labelled both `monthly_refill` — the spelling this module's own doc comment
+/// calls canonical. A user who followed the documented spelling got `goal: null`
+/// on the Budget screen's envelope card and a fully populated entry on the Goals
+/// screen: the configured goal silently dropped from one of the two surfaces
+/// that show goals. Report `C:C-13`.
+#[test]
+fn c_13_monthly_refill_spelling_reaches_envelope_status_too() {
+    let toml = toml_with(
+        "[[envelope]]
+name = \"Groceries\"
+accounts = [\"expenses:food:groceries\"]
+default_monthly = \"600.00\"
+rollover = false
+goal = { kind = \"monthly_refill\", amount = \"600.00\" }
+
+[[envelope]]
+name = \"Dining\"
+accounts = [\"expenses:gifts:christmas\"]
+default_monthly = \"200.00\"
+rollover = false
+goal = { kind = \"monthly_funding\", amount = \"200.00\" }
+
+[envelope_allocations.\"2026-04\"]
+Groceries = \"600.00\"
+Dining = \"200.00\"
+",
+    );
+    let (_d, path) = fixture_dir(&toml, NO_TXNS_JOURNAL);
+    let store = GleanStore::from_dir(&path).unwrap();
+
+    let statuses = store.get_envelope_status(2026, 4).unwrap();
+    let groceries = statuses.iter().find(|e| e.name == "Groceries").unwrap();
+    let dining    = statuses.iter().find(|e| e.name == "Dining").unwrap();
+
+    let g_goal = groceries.goal.as_ref()
+        .expect("a `monthly_refill` goal must reach EnvelopeStatus, not just the Goals screen");
+    let d_goal = dining.goal.as_ref().expect("the legacy spelling keeps working");
+
+    // Both surfaces emit the same normalised label, whichever spelling the
+    // config used — the Goals screen has always reported `monthly_refill`.
+    assert_eq!(g_goal.kind, "monthly_refill");
+    assert_eq!(d_goal.kind, "monthly_refill", "the legacy spelling is normalised too");
+    assert_eq!(g_goal.progress, Decimal::ONE);
+    assert!(g_goal.on_track);
+
+    let as_of = NaiveDate::from_ymd_opt(2026, 4, 18).unwrap();
+    let progs = store.get_goal_progress(as_of).unwrap();
+    assert_eq!(find(&progs, "Groceries").goal_type, "monthly_refill");
+    assert_eq!(find(&progs, "Dining").goal_type, "monthly_refill");
+}

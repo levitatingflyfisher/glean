@@ -1,0 +1,60 @@
+$ glean status --month 2026-01
+=== 2026 01 ===
+
+Income            3040.00
+Expenses           325.00
+─────────────────────
+Cash Flow         2715.00
+Savings Rate        89.3%
+Net Worth         4465.00
+
+=== Tithing 2026 ===
+Base              3000.00
+Rate                10.0%
+─────────────────────
+Owed               300.00
+Paid                    0  (expenses:giving:tithing)
+Still to give      300.00
+$ glean status --month 2026-01 --json
+{
+  "expenses": "325.00",
+  "income": "3040.00",
+  "month": 1,
+  "net_cash_flow": "2715.00",
+  "net_worth": "4465.00",
+  "savings_rate_pct": "89.3100",
+  "tithing": {
+    "balance": "300.00",
+    "base": "3000.00",
+    "excluded": "0",
+    "gross_base": "3000.00",
+    "income_elsewhere": [],
+    "no_base_income": false,
+    "off": false,
+    "owed": "300.00",
+    "paid": "0",
+    "paid_accounts": [
+      "expenses:giving:tithing"
+    ],
+    "rate_pct": "10.0",
+    "year": 2026
+  },
+  "year": 2026
+}
+$ glean status --month 2025-12
+=== 2025 12 ===
+
+Income            3000.00
+Expenses           950.00
+─────────────────────
+Cash Flow         2050.00
+Savings Rate        68.3%
+Net Worth         2050.00
+
+=== Tithing 2025 ===
+Base              3000.00
+Rate                10.0%
+─────────────────────
+Owed               300.00
+Paid                    0  (expenses:giving:tithing)
+Still to give      300.00

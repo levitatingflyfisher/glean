@@ -1,0 +1,417 @@
+$ glean export
+Date,Payee,Amount,Account,Currency,Tags,ID,Reviewed,Money in/out
+2025-12-20,Payroll,3000.00,assets:checking,USD,,00000000-0000-4000-a000-000000000101,true,3000.00
+2025-12-20,Payroll,-3000.00,income:salary,USD,,00000000-0000-4000-a000-000000000101,true,
+2025-12-22,Airline,600.00,expenses:travel:air,USD,trip:alps,00000000-0000-4000-a000-000000000102,true,
+2025-12-22,Airline,-600.00,liabilities:credit:amex,USD,trip:alps,00000000-0000-4000-a000-000000000102,true,-600.00
+2025-12-23,Hotel,400.00,expenses:travel:lodging,USD,kid:emma;trip:alps,00000000-0000-4000-a000-000000000103,true,
+2025-12-23,Hotel,-400.00,liabilities:credit:amex,USD,kid:emma;trip:alps,00000000-0000-4000-a000-000000000103,true,-400.00
+2025-12-28,Hotel refund,50.00,liabilities:credit:amex,USD,trip:alps,00000000-0000-4000-a000-000000000104,true,50.00
+2025-12-28,Hotel refund,-50.00,expenses:travel:lodging,USD,trip:alps,00000000-0000-4000-a000-000000000104,true,
+2026-01-02,Market,70.00,expenses:food:groceries,USD,trip:alps,00000000-0000-4000-a000-000000000105,true,
+2026-01-02,Market,30.00,expenses:household,USD,trip:alps,00000000-0000-4000-a000-000000000105,true,
+2026-01-02,Market,-100.00,liabilities:credit:amex,USD,trip:alps,00000000-0000-4000-a000-000000000105,true,-100.00
+2026-01-03,Train,25.00,expenses:transportation:train,USD,trip:alps,00000000-0000-4000-a000-000000000106,true,
+2026-01-03,Train,-25.00,assets:checking,USD,,00000000-0000-4000-a000-000000000106,true,-25.00
+2026-01-05,Payroll,3000.00,assets:checking,USD,,00000000-0000-4000-a000-000000000107,true,3000.00
+2026-01-05,Payroll,-3000.00,income:salary,USD,,00000000-0000-4000-a000-000000000107,true,
+2026-01-06,Groceries,200.00,expenses:food:groceries,USD,,00000000-0000-4000-a000-000000000108,true,
+2026-01-06,Groceries,-200.00,liabilities:credit:amex,USD,,00000000-0000-4000-a000-000000000108,true,-200.00
+2026-01-07,401k,300.00,expenses:retirement:401k,USD,,00000000-0000-4000-a000-000000000109,true,
+2026-01-07,401k,-300.00,assets:checking,USD,,00000000-0000-4000-a000-000000000109,true,-300.00
+2026-01-08,Amex payment,1000.00,liabilities:credit:amex,USD,,00000000-0000-4000-a000-000000000110,true,1000.00
+2026-01-08,Amex payment,-1000.00,assets:checking,USD,,00000000-0000-4000-a000-000000000110,true,-1000.00
+2026-01-09,Souvenir money from a friend,40.00,assets:checking,USD,trip:alps,00000000-0000-4000-a000-000000000111,true,40.00
+2026-01-09,Souvenir money from a friend,-40.00,income:gifts,USD,trip:alps,00000000-0000-4000-a000-000000000111,true,
+2026-02-01,Coffee,5.00,expenses:food:coffee,USD,kid:emma,00000000-0000-4000-a000-000000000112,true,
+2026-02-01,Coffee,-5.00,assets:cash,USD,kid:emma,00000000-0000-4000-a000-000000000112,true,-5.00
+$ glean export --year 2026 --format json
+[
+  {
+    "id": "00000000-0000-4000-a000-000000000105",
+    "date": "2026-01-02",
+    "payee": "Market",
+    "description": null,
+    "reviewed": true,
+    "reviewed_by": null,
+    "transfer_pair": null,
+    "reimburses": null,
+    "import_source": null,
+    "import_file": null,
+    "import_line": null,
+    "auto_categorized": false,
+    "notes": null,
+    "journal_file": "<DIR>/2026.journal",
+    "journal_line": 1,
+    "postings": [
+      {
+        "account": "expenses:food:groceries",
+        "amount": "70.00",
+        "currency": "USD",
+        "tags": [
+          "trip:alps"
+        ]
+      },
+      {
+        "account": "expenses:household",
+        "amount": "30.00",
+        "currency": "USD",
+        "tags": [
+          "trip:alps"
+        ]
+      },
+      {
+        "account": "liabilities:credit:amex",
+        "amount": "-100.00",
+        "currency": "USD",
+        "tags": [
+          "trip:alps"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "00000000-0000-4000-a000-000000000106",
+    "date": "2026-01-03",
+    "payee": "Train",
+    "description": null,
+    "reviewed": true,
+    "reviewed_by": null,
+    "transfer_pair": null,
+    "reimburses": null,
+    "import_source": null,
+    "import_file": null,
+    "import_line": null,
+    "auto_categorized": false,
+    "notes": null,
+    "journal_file": "<DIR>/2026.journal",
+    "journal_line": 7,
+    "postings": [
+      {
+        "account": "expenses:transportation:train",
+        "amount": "25.00",
+        "currency": "USD",
+        "tags": [
+          "trip:alps"
+        ]
+      },
+      {
+        "account": "assets:checking",
+        "amount": "-25.00",
+        "currency": "USD",
+        "tags": []
+      }
+    ]
+  },
+  {
+    "id": "00000000-0000-4000-a000-000000000107",
+    "date": "2026-01-05",
+    "payee": "Payroll",
+    "description": null,
+    "reviewed": true,
+    "reviewed_by": null,
+    "transfer_pair": null,
+    "reimburses": null,
+    "import_source": null,
+    "import_file": null,
+    "import_line": null,
+    "auto_categorized": false,
+    "notes": null,
+    "journal_file": "<DIR>/2026.journal",
+    "journal_line": 12,
+    "postings": [
+      {
+        "account": "assets:checking",
+        "amount": "3000.00",
+        "currency": "USD",
+        "tags": []
+      },
+      {
+        "account": "income:salary",
+        "amount": "-3000.00",
+        "currency": "USD",
+        "tags": []
+      }
+    ]
+  },
+  {
+    "id": "00000000-0000-4000-a000-000000000108",
+    "date": "2026-01-06",
+    "payee": "Groceries",
+    "description": null,
+    "reviewed": true,
+    "reviewed_by": null,
+    "transfer_pair": null,
+    "reimburses": null,
+    "import_source": null,
+    "import_file": null,
+    "import_line": null,
+    "auto_categorized": false,
+    "notes": null,
+    "journal_file": "<DIR>/2026.journal",
+    "journal_line": 17,
+    "postings": [
+      {
+        "account": "expenses:food:groceries",
+        "amount": "200.00",
+        "currency": "USD",
+        "tags": []
+      },
+      {
+        "account": "liabilities:credit:amex",
+        "amount": "-200.00",
+        "currency": "USD",
+        "tags": []
+      }
+    ]
+  },
+  {
+    "id": "00000000-0000-4000-a000-000000000109",
+    "date": "2026-01-07",
+    "payee": "401k",
+    "description": null,
+    "reviewed": true,
+    "reviewed_by": null,
+    "transfer_pair": null,
+    "reimburses": null,
+    "import_source": null,
+    "import_file": null,
+    "import_line": null,
+    "auto_categorized": false,
+    "notes": null,
+    "journal_file": "<DIR>/2026.journal",
+    "journal_line": 22,
+    "postings": [
+      {
+        "account": "expenses:retirement:401k",
+        "amount": "300.00",
+        "currency": "USD",
+        "tags": []
+      },
+      {
+        "account": "assets:checking",
+        "amount": "-300.00",
+        "currency": "USD",
+        "tags": []
+      }
+    ]
+  },
+  {
+    "id": "00000000-0000-4000-a000-000000000110",
+    "date": "2026-01-08",
+    "payee": "Amex payment",
+    "description": null,
+    "reviewed": true,
+    "reviewed_by": null,
+    "transfer_pair": null,
+    "reimburses": null,
+    "import_source": null,
+    "import_file": null,
+    "import_line": null,
+    "auto_categorized": false,
+    "notes": null,
+    "journal_file": "<DIR>/2026.journal",
+    "journal_line": 27,
+    "postings": [
+      {
+        "account": "liabilities:credit:amex",
+        "amount": "1000.00",
+        "currency": "USD",
+        "tags": []
+      },
+      {
+        "account": "assets:checking",
+        "amount": "-1000.00",
+        "currency": "USD",
+        "tags": []
+      }
+    ]
+  },
+  {
+    "id": "00000000-0000-4000-a000-000000000111",
+    "date": "2026-01-09",
+    "payee": "Souvenir money from a friend",
+    "description": null,
+    "reviewed": true,
+    "reviewed_by": null,
+    "transfer_pair": null,
+    "reimburses": null,
+    "import_source": null,
+    "import_file": null,
+    "import_line": null,
+    "auto_categorized": false,
+    "notes": null,
+    "journal_file": "<DIR>/2026.journal",
+    "journal_line": 32,
+    "postings": [
+      {
+        "account": "assets:checking",
+        "amount": "40.00",
+        "currency": "USD",
+        "tags": [
+          "trip:alps"
+        ]
+      },
+      {
+        "account": "income:gifts",
+        "amount": "-40.00",
+        "currency": "USD",
+        "tags": [
+          "trip:alps"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "00000000-0000-4000-a000-000000000112",
+    "date": "2026-02-01",
+    "payee": "Coffee",
+    "description": null,
+    "reviewed": true,
+    "reviewed_by": null,
+    "transfer_pair": null,
+    "reimburses": null,
+    "import_source": null,
+    "import_file": null,
+    "import_line": null,
+    "auto_categorized": false,
+    "notes": null,
+    "journal_file": "<DIR>/2026.journal",
+    "journal_line": 37,
+    "postings": [
+      {
+        "account": "expenses:food:coffee",
+        "amount": "5.00",
+        "currency": "USD",
+        "tags": [
+          "kid:emma"
+        ]
+      },
+      {
+        "account": "assets:cash",
+        "amount": "-5.00",
+        "currency": "USD",
+        "tags": [
+          "kid:emma"
+        ]
+      }
+    ]
+  }
+]
+$ glean export --year 2025 --month 12
+Date,Payee,Amount,Account,Currency,Tags,ID,Reviewed,Money in/out
+2025-12-20,Payroll,3000.00,assets:checking,USD,,00000000-0000-4000-a000-000000000101,true,3000.00
+2025-12-20,Payroll,-3000.00,income:salary,USD,,00000000-0000-4000-a000-000000000101,true,
+2025-12-22,Airline,600.00,expenses:travel:air,USD,trip:alps,00000000-0000-4000-a000-000000000102,true,
+2025-12-22,Airline,-600.00,liabilities:credit:amex,USD,trip:alps,00000000-0000-4000-a000-000000000102,true,-600.00
+2025-12-23,Hotel,400.00,expenses:travel:lodging,USD,kid:emma;trip:alps,00000000-0000-4000-a000-000000000103,true,
+2025-12-23,Hotel,-400.00,liabilities:credit:amex,USD,kid:emma;trip:alps,00000000-0000-4000-a000-000000000103,true,-400.00
+2025-12-28,Hotel refund,50.00,liabilities:credit:amex,USD,trip:alps,00000000-0000-4000-a000-000000000104,true,50.00
+2025-12-28,Hotel refund,-50.00,expenses:travel:lodging,USD,trip:alps,00000000-0000-4000-a000-000000000104,true,
+$ glean search groceries
+2 transaction(s) matching "groceries" — money in +, money out −; * reviewed, ! pending:
+
+* 2026-01-02  Market                                       -100.00  expenses:food:groceries  []
+* 2026-01-06  Groceries                                    -200.00  expenses:food:groceries  []
+$ glean search alps --year 2026
+3 transaction(s) matching "alps" — money in +, money out −; * reviewed, ! pending:
+
+* 2026-01-02  Market                                       -100.00  expenses:food:groceries  []
+* 2026-01-03  Train                                         -25.00  expenses:transportation:train  []
+* 2026-01-09  Souvenir money from a friend                   40.00  income:gifts  []
+$ glean search a --year 2026 --month 1
+7 transaction(s) matching "a" — money in +, money out −; * reviewed, ! pending:
+
+* 2026-01-02  Market                                       -100.00  expenses:food:groceries  []
+* 2026-01-03  Train                                         -25.00  expenses:transportation:train  []
+* 2026-01-05  Payroll                                      3000.00  income:salary  []
+* 2026-01-06  Groceries                                    -200.00  expenses:food:groceries  []
+* 2026-01-07  401k                                         -300.00  expenses:retirement:401k  []
+* 2026-01-08  Amex payment                        transfer 1000.00  assets:checking → liabilities:credit:amex  []
+* 2026-01-09  Souvenir money from a friend                   40.00  income:gifts  []
+$ glean tag list
+TAG          TXNS  NET EXPENSES
+kid:emma        2        405.00
+trip:alps       6       1075.00
+$ glean tag list --year 2026
+TAG          TXNS  NET EXPENSES
+kid:emma        1          5.00
+trip:alps       3        125.00
+$ glean tag totals trip:alps
+trip:alps — 6 transactions (all dates)
+
+Expenses
+  expenses:travel:air                  600.00
+  expenses:travel:lodging              350.00
+  expenses:food:groceries               70.00
+  expenses:household                    30.00
+  expenses:transportation:train         25.00
+  Net expenses                        1075.00
+
+Income
+  income:gifts                          40.00
+  Net income                            40.00
+$ glean tag totals trip:alps --year 2026 --month 1 --json
+{
+  "expense_categories": [
+    {
+      "account": "expenses:food:groceries",
+      "amount": "70.00"
+    },
+    {
+      "account": "expenses:household",
+      "amount": "30.00"
+    },
+    {
+      "account": "expenses:transportation:train",
+      "amount": "25.00"
+    }
+  ],
+  "expenses": "125.00",
+  "income": "40.00",
+  "income_categories": [
+    {
+      "account": "income:gifts",
+      "amount": "40.00"
+    }
+  ],
+  "period": "2026-01",
+  "tag": "trip:alps",
+  "transactions": 3
+}
+$ glean status --year 2026
+=== 2026 ===
+
+Income            3040.00
+Expenses           330.00
+─────────────────────
+Cash Flow         2710.00
+Savings Rate        89.1%
+Net Worth         4460.00
+
+=== Tithing 2026 ===
+Base              3000.00
+Rate                10.0%
+─────────────────────
+Owed               300.00
+Paid                    0  (expenses:giving:tithing)
+Still to give      300.00
+$ glean status --tag trip:alps --json
+{
+  "expenses": "1075.00",
+  "income": "40.00",
+  "net_cash_flow": "-1035.00",
+  "net_worth": "4460.00",
+  "net_worth_scope": "whole-ledger",
+  "period": "all dates",
+  "savings_rate_pct": "-2587.500",
+  "scope": {
+    "accounts": [],
+    "from": null,
+    "payee_contains": null,
+    "tags": [
+      "trip:alps"
+    ],
+    "to": null
+  }
+}

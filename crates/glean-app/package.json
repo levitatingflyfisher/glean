@@ -1,7 +1,7 @@
 {
   "name": "glean-app",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -15,6 +15,7 @@
     "@tauri-apps/api": "^2.11.1",
     "@tauri-apps/plugin-os": "^2.3.2",
     "d3-array": "3.2.5",
+    "d3-hierarchy": "3.1.2",
     "d3-sankey": "0.12.3",
     "d3-scale": "4.0.3",
     "d3-shape": "3.2.1",
@@ -25,7 +26,9 @@
     "@tauri-apps/cli": "^2.11.4",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
+    "@testing-library/user-event": "^14.6.1",
     "@types/d3-array": "3.2.2",
+    "@types/d3-hierarchy": "3.1.7",
     "@types/d3-sankey": "0.12.5",
     "@types/d3-scale": "4.0.9",
     "@types/d3-shape": "3.2.0",

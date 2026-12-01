@@ -1,0 +1,212 @@
+spending_by_category depth 1
+[
+  {
+    "amount": "950.00",
+    "category": "expenses",
+    "month": "2025-12"
+  },
+  {
+    "amount": "325.00",
+    "category": "expenses",
+    "month": "2026-01"
+  },
+  {
+    "amount": "5.00",
+    "category": "expenses",
+    "month": "2026-02"
+  }
+]
+spending_by_category depth 2
+[
+  {
+    "amount": "950.00",
+    "category": "expenses:travel",
+    "month": "2025-12"
+  },
+  {
+    "amount": "270.00",
+    "category": "expenses:food",
+    "month": "2026-01"
+  },
+  {
+    "amount": "30.00",
+    "category": "expenses:household",
+    "month": "2026-01"
+  },
+  {
+    "amount": "25.00",
+    "category": "expenses:transportation",
+    "month": "2026-01"
+  },
+  {
+    "amount": "5.00",
+    "category": "expenses:food",
+    "month": "2026-02"
+  }
+]
+spending_by_category depth 3
+[
+  {
+    "amount": "600.00",
+    "category": "expenses:travel:air",
+    "month": "2025-12"
+  },
+  {
+    "amount": "350.00",
+    "category": "expenses:travel:lodging",
+    "month": "2025-12"
+  },
+  {
+    "amount": "270.00",
+    "category": "expenses:food:groceries",
+    "month": "2026-01"
+  },
+  {
+    "amount": "30.00",
+    "category": "expenses:household",
+    "month": "2026-01"
+  },
+  {
+    "amount": "25.00",
+    "category": "expenses:transportation:train",
+    "month": "2026-01"
+  },
+  {
+    "amount": "5.00",
+    "category": "expenses:food:coffee",
+    "month": "2026-02"
+  }
+]
+income_vs_expense
+[
+  {
+    "expense": "950.00",
+    "income": "3000.00",
+    "month": "2025-12",
+    "net": "2050.00"
+  },
+  {
+    "expense": "325.00",
+    "income": "3040.00",
+    "month": "2026-01",
+    "net": "2715.00"
+  },
+  {
+    "expense": "5.00",
+    "income": "0",
+    "month": "2026-02",
+    "net": "-5.00"
+  }
+]
+net_worth_trend
+[
+  {
+    "assets": "3000.00",
+    "liabilities": "950.00",
+    "month": "2025-12",
+    "net_worth": "2050.00"
+  },
+  {
+    "assets": "4715.00",
+    "liabilities": "250.00",
+    "month": "2026-01",
+    "net_worth": "4465.00"
+  },
+  {
+    "assets": "4710.00",
+    "liabilities": "250.00",
+    "month": "2026-02",
+    "net_worth": "4460.00"
+  }
+]
+five_numbers 2025-12
+{
+  "net_cash_flow": "2050.00",
+  "net_worth": "2050.00",
+  "savings_rate": "0.6833",
+  "total_expenses": "950.00",
+  "total_income": "3000.00"
+}
+category_spending 2025-12
+[
+  [
+    "expenses:travel",
+    "950.00"
+  ]
+]
+five_numbers 2026-1
+{
+  "net_cash_flow": "2715.00",
+  "net_worth": "4465.00",
+  "savings_rate": "0.8931",
+  "total_expenses": "325.00",
+  "total_income": "3040.00"
+}
+category_spending 2026-1
+[
+  [
+    "expenses:food",
+    "270.00"
+  ],
+  [
+    "expenses:household",
+    "30.00"
+  ],
+  [
+    "expenses:transportation",
+    "25.00"
+  ]
+]
+five_numbers 2026-2
+{
+  "net_cash_flow": "-5.00",
+  "net_worth": "4460.00",
+  "savings_rate": "0",
+  "total_expenses": "5.00",
+  "total_income": "0"
+}
+category_spending 2026-2
+[
+  [
+    "expenses:food",
+    "5.00"
+  ]
+]
+five_numbers_year 2025
+{
+  "net_cash_flow": "2050.00",
+  "net_worth": "2050.00",
+  "savings_rate": "0.6833",
+  "total_expenses": "950.00",
+  "total_income": "3000.00"
+}
+category_spending_year 2025
+[
+  [
+    "expenses:travel",
+    "950.00"
+  ]
+]
+five_numbers_year 2026
+{
+  "net_cash_flow": "2710.00",
+  "net_worth": "4460.00",
+  "savings_rate": "0.8914",
+  "total_expenses": "330.00",
+  "total_income": "3040.00"
+}
+category_spending_year 2026
+[
+  [
+    "expenses:food",
+    "275.00"
+  ],
+  [
+    "expenses:household",
+    "30.00"
+  ],
+  [
+    "expenses:transportation",
+    "25.00"
+  ]
+]

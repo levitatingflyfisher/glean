@@ -35,15 +35,19 @@ npm test                   # vitest — the React/TypeScript component suite
 ## Set up a data directory
 
 A Glean data directory holds a `glean.toml` and your monthly `.journal` files.
-Create one:
+Create one with `glean init` (the desktop app's "Set up a new journal here" does
+the same):
 
 ```bash
-mkdir -p ~/finances
-cd ~/finances
+glean init ~/finances                  # tithing off
+glean init ~/finances --tithing 0.10   # or: a 10% giving target
 ```
 
-Write a minimal `glean.toml`. The `[tithing]` and `[sync]` sections are required
-by the schema; everything else has sensible defaults.
+It writes a commented `glean.toml`, a starter `accounts.journal` and this year's
+folder, refuses to overwrite an existing `glean.toml`, and prints the next steps.
+To write the settings by hand instead: a minimal `glean.toml`. Every section is optional — an empty file opens —
+but stating `[tithing]` makes the giving target explicit. (Omitted, it is the
+block below: tithing off.) `[sync]` is parsed but nothing reads it yet.
 
 ```toml
 # ~/finances/glean.toml

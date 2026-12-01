@@ -1,8 +1,9 @@
 import { useState, useEffect, type FormEvent } from 'react';
 import * as api from '../api';
-import Modal from '../components/Modal';
 import { todayLocalYMD } from '../helpers';
+import { useUndo, LocusUndo } from '../undo';
 import type { Period, RecurrenceRule, RecurrenceCadence, DayOfWeek } from '../types';
+import { categoryName } from '../categoryName';
 
 interface Props {
   period:    Period;
@@ -36,7 +37,11 @@ export default function Recurring({ reloadKey, reload, isMobile }: Props) {
   const [formOpen, setFormOpen] = useState(false);
   const [editing,  setEditing]  = useState<RecurrenceRule | null>(null);
   const [draft,    setDraft]    = useState<RecurrenceRule>(blankRule());
-  const [confirmDelete, setConfirmDelete] = useState<RecurrenceRule | null>(null);
+  // Delete acts at once and says so with an Undo beside it (WP-02): the
+  // change is in the universal history, so a confirmation dialog would only
+  // stand between the user and an act they can take back.
+  const [deleted, setDeleted] = useState<{ name: string; undoId: string | null } | null>(null);
+  const undoCtx = useUndo();
 
   useEffect(() => {
     let cancelled = false;
@@ -91,12 +96,10 @@ export default function Recurring({ reloadKey, reload, isMobile }: Props) {
     }
   }
 
-  async function confirmDeleteRule() {
-    if (!confirmDelete) return;
-    const rule = confirmDelete;
-    setConfirmDelete(null);
+  async function deleteRule(rule: RecurrenceRule) {
     try {
       await api.deleteRecurrence(rule.name);
+      setDeleted({ name: rule.name, undoId: await undoCtx.latestId() });
       reload();
     } catch (err) {
       setError(String(err));
@@ -108,24 +111,29 @@ export default function Recurring({ reloadKey, reload, isMobile }: Props) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <h2 style={{ color: 'var(--text-dim)', fontSize: 12, textTransform: 'uppercase',
-                     letterSpacing: '.8px', margin: 0 }}>
-          Recurring Transactions
-        </h2>
+        <h1 className="t-screen">Recurring transactions</h1>
         <button
           className="btn-primary"
           disabled={isMobile}
           onClick={openAddForm}
         >
-          + Add Rule
+          + Add rule
         </button>
       </div>
 
       {error && <div className="error">{error}</div>}
 
+      {deleted && (
+        <div className="alert" role="status" data-testid="recurring-notice"
+             style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <span>Deleted {deleted.name}. Entries it already made are kept.</span>
+          <LocusUndo id={deleted.undoId} onDone={() => setDeleted(null)} />
+        </div>
+      )}
+
       {rules.length === 0 ? (
         <div className="card" style={{ color: 'var(--text-dim)' }}>
-          No recurring rules configured. Click <strong>Add Rule</strong> to
+          No recurring rules configured. Click <strong>Add rule</strong> to
           create one.
         </div>
       ) : (
@@ -134,18 +142,21 @@ export default function Recurring({ reloadKey, reload, isMobile }: Props) {
             <div key={rule.name} className="card">
               <div style={{ display: 'flex', justifyContent: 'space-between',
                             alignItems: 'baseline', marginBottom: 4 }}>
-                <div style={{ fontWeight: 600 }}>{rule.name}</div>
-                <div style={{ fontSize: 13 }}>{api.fmtUsd(rule.amount)}</div>
+                <h2 className="t-card">{rule.name}</h2>
+                {/* Each occurrence from the household's side (Rust); the
+                    editor below keeps the rule's own amount field. */}
+                <div data-testid="rule-amount" style={{ fontSize: '0.8667rem' }}>{api.fmtUsd(rule.household_amount ?? rule.amount)}</div>
               </div>
-              <div style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 8 }}>
+              <div style={{ fontSize: '0.8rem', color: 'var(--text-dim)', marginBottom: 8 }}>
                 {rule.cadence}
                 {rule.day_of_month != null && ` · day ${rule.day_of_month}`}
                 {rule.day_of_week        && ` · ${rule.day_of_week}`}
                 {' · starts '}{rule.start_date}
                 {rule.end_date && ` · ends ${rule.end_date}`}
               </div>
-              <div style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 8 }}>
-                {rule.category} → {rule.offset_account}
+              <div style={{ fontSize: '0.8rem', color: 'var(--text-dim)', marginBottom: 8 }}
+                   title={`${rule.category} → ${rule.offset_account}`}>
+                {categoryName(rule.category)} · {rule.offset_account}
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
@@ -160,7 +171,7 @@ export default function Recurring({ reloadKey, reload, isMobile }: Props) {
                   type="button"
                   className="btn-secondary"
                   disabled={isMobile}
-                  onClick={() => setConfirmDelete(rule)}
+                  onClick={() => deleteRule(rule)}
                 >
                   Delete
                 </button>
@@ -282,29 +293,11 @@ export default function Recurring({ reloadKey, reload, isMobile }: Props) {
         </form>
       )}
 
-      {confirmDelete && (
-        <Modal onClose={() => setConfirmDelete(null)}>
-          <h3 style={{ marginTop: 0 }}>Delete recurring rule?</h3>
-          <p style={{ color: 'var(--text-dim)' }}>
-            This will remove <strong>{confirmDelete.name}</strong>. Already
-            materialized transactions will not be affected.
-          </p>
-          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-            <button type="button" className="btn-secondary"
-                    onClick={() => setConfirmDelete(null)}>
-              Cancel
-            </button>
-            <button type="button" className="btn-primary" onClick={confirmDeleteRule}>
-              Delete
-            </button>
-          </div>
-        </Modal>
-      )}
     </div>
   );
 }
 
 const rowStyle: React.CSSProperties = {
   display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-  gap: 10, fontSize: 13, color: 'var(--text-dim)',
+  gap: 10, fontSize: '0.8667rem', color: 'var(--text-dim)',
 };

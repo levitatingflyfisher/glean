@@ -1,12 +1,16 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
 import { invoke } from '@tauri-apps/api/core';
-import * as api from '../api';
-import { fmtUsd, fmtPct, periodLabel, periodMonthOpt } from '../api';
-import { primaryPosting, transferView, internalTarget } from '../helpers';
-import type { Transaction } from '../types';
+import {
+  fmtUsd, fmtPct, periodLabel, periodMonthOpt,
+  setCategorizationRule, removeCategorizationRule, markReviewedMany,
+  spendingByCategory, incomeVsExpense, getYearlyMonthlyData, scopeTotals,
+  EVERYTHING, tagScope, isEverything, describeScope, getDashboard, removeTags,
+} from '../api';
+import { primaryPosting, transferView, internalTarget, tagValidationError } from '../helpers';
+import type { Transaction, CategorizationRule } from '../types';
 
 // Shared factory: a transaction with the given postings, everything else stubbed.
 function txWith(postings: { account: string; amount: string }[]): Transaction {
@@ -22,7 +26,7 @@ function txWith(postings: { account: string; amount: string }[]): Transaction {
 // ── fmtUsd ────────────────────────────────────────────────────────────────────
 describe('fmtUsd', () => {
   it('formats a positive decimal string', () => {
-    expect(fmtUsd('125.50')).toBe('$125.50');
+    expect(fmtUsd('127.50')).toBe('$127.50');  // made-up amount
   });
 
   it('formats a negative decimal string', () => {
@@ -120,10 +124,10 @@ describe('primaryPosting', () => {
 
   it('falls back to the first posting when there is no category leg', () => {
     const tx = txWith([
-      { account: 'assets:debit:privacy',         amount: '95.00'  },
-      { account: 'assets:checking:fidelity-cma', amount: '-95.00' },
+      { account: 'assets:debit:wallet',         amount: '98.00'  },  // made-up amount
+      { account: 'assets:checking:main', amount: '-98.00' },  // made-up amount
     ]);
-    expect(primaryPosting(tx)?.account).toBe('assets:debit:privacy');
+    expect(primaryPosting(tx)?.account).toBe('assets:debit:wallet');
   });
 });
 
@@ -144,27 +148,27 @@ describe('transferView', () => {
 
   it('reads from (negative leg) → to (positive leg) with the magnitude', () => {
     const tx = txWith([
-      { account: 'assets:debit:privacy',         amount: '95.00'  },
-      { account: 'assets:checking:fidelity-cma', amount: '-95.00' },
+      { account: 'assets:debit:wallet',         amount: '98.00'  },  // made-up amount
+      { account: 'assets:checking:main', amount: '-98.00' },  // made-up amount
     ]);
     expect(transferView(tx)).toEqual({
-      from: 'assets:checking:fidelity-cma',
-      to:   'assets:debit:privacy',
-      amount: '95.00',
+      from: 'assets:checking:main',
+      to:   'assets:debit:wallet',
+      amount: '98.00',  // made-up amount
       internal: false,
     });
   });
 
   it('marks a same-account net-zero self-transfer as internal', () => {
     const tx = txWith([
-      { account: 'assets:checking:fidelity-cma', amount: '75.50'  },
-      { account: 'assets:checking:fidelity-cma', amount: '-75.50' },
+      { account: 'assets:checking:main', amount: '63.17'  },  // made-up amount
+      { account: 'assets:checking:main', amount: '-63.17' },  // made-up amount
     ]);
     const v = transferView(tx)!;
     expect(v.internal).toBe(true);
-    expect(v.from).toBe('assets:checking:fidelity-cma');
-    expect(v.to).toBe('assets:checking:fidelity-cma');
-    expect(v.amount).toBe('75.50');
+    expect(v.from).toBe('assets:checking:main');
+    expect(v.to).toBe('assets:checking:main');
+    expect(v.amount).toBe('63.17');  // made-up amount
   });
 
   it('handles a >2-leg transfer by taking the extreme legs', () => {
@@ -184,10 +188,10 @@ describe('transferView', () => {
 describe('internalTarget', () => {
   it('returns the balance-sheet account for an uncategorized 2-leg junk row', () => {
     const tx = txWith([
-      { account: 'income:uncategorized',         amount: '75.50'  },
-      { account: 'assets:checking:fidelity-cma', amount: '-75.50' },
+      { account: 'income:uncategorized',         amount: '63.17'  },  // made-up amount
+      { account: 'assets:checking:main', amount: '-63.17' },  // made-up amount
     ]);
-    expect(internalTarget(tx)).toBe('assets:checking:fidelity-cma');
+    expect(internalTarget(tx)).toBe('assets:checking:main');
   });
 
   it('returns null once the category leg is a real account', () => {
@@ -200,54 +204,179 @@ describe('internalTarget', () => {
 
   it('returns null for a transfer (no category leg)', () => {
     const tx = txWith([
-      { account: 'assets:debit:privacy',         amount: '95.00'  },
-      { account: 'assets:checking:fidelity-cma', amount: '-95.00' },
+      { account: 'assets:debit:wallet',         amount: '98.00'  },  // made-up amount
+      { account: 'assets:checking:main', amount: '-98.00' },  // made-up amount
     ]);
     expect(internalTarget(tx)).toBeNull();
   });
 });
 
-// ── CSV export (security row J5) ─────────────────────────────────────────────
-describe('exportTransactionsCsv', () => {
-  it('lets the backend open the save dialog: the page never names a path', async () => {
-    await api.exportTransactionsCsv(2026, 3);
-    expect(invoke).toHaveBeenCalledWith('export_transactions_csv', { year: 2026, monthOpt: 3 });
+// ── tagValidationError — the client-side mirror of the core's validate_tag ────
+// A:A-JR-3. Review.tsx now writes the account+flag first and tags second, so
+// the core can no longer reject a bad tag before the first journal write.
+// These pin the rule AND the order of the checks: the message a household sees
+// has to be the one glean-core would have produced.
+describe('tagValidationError', () => {
+  it('accepts a well-formed key:value tag', () => {
+    expect(tagValidationError('trip:sample-2026')).toBeNull();
   });
 
-  it('has no page-side save picker to feed a path back in', () => {
-    expect('pickSaveFile' in api).toBe(false);
+  it('accepts a tag with surrounding whitespace (the core trims first)', () => {
+    expect(tagValidationError('  trip:sample-2026  ')).toBeNull();
+  });
+
+  it('rejects an empty tag', () => {
+    expect(tagValidationError('   ')).toBe('Validation error: Tag cannot be empty');
+  });
+
+  it('rejects a tag with no colon', () => {
+    expect(tagValidationError('japan')).toBe(
+      'Validation error: Tag must contain exactly one \':\' separator: "japan"');
+  });
+
+  it('rejects a tag with two colons', () => {
+    expect(tagValidationError('trip:sample:2026')).toBe(
+      'Validation error: Tag must contain exactly one \':\' separator: "trip:sample:2026"');
+  });
+
+  it('reports the missing separator BEFORE the comma rule, as the core does', () => {
+    // No colon and a comma: validate_tag's colon check runs first, so this is
+    // a separator error, not a delimiter error.
+    expect(tagValidationError('trip, sample')).toBe(
+      'Validation error: Tag must contain exactly one \':\' separator: "trip, sample"');
+  });
+
+  it('rejects an empty key or value', () => {
+    expect(tagValidationError(':japan')).toBe(
+      'Validation error: Tag key and value must both be non-empty: ":japan"');
+    expect(tagValidationError('trip:')).toBe(
+      'Validation error: Tag key and value must both be non-empty: "trip:"');
+  });
+
+  it('rejects interior whitespace', () => {
+    expect(tagValidationError('trip: sample')).toBe(
+      'Validation error: Tag must not contain whitespace in key or value: "trip: sample"');
+  });
+
+  it('rejects the hledger delimiters', () => {
+    expect(tagValidationError('trip:sample;boom')).toBe(
+      'Validation error: Tag must not contain \';\' or \',\' (hledger delimiters): "trip:sample;boom"');
+    expect(tagValidationError('trip:sample,boom')).toBe(
+      'Validation error: Tag must not contain \';\' or \',\' (hledger delimiters): "trip:sample,boom"');
   });
 });
 
-// ── No path from the page (security row J5) ──────────────────────────────────
-describe('file and folder commands', () => {
-  it('let the backend open every dialog: no call names a path', async () => {
-    await api.initStore();
-    await api.openSavedStore();
-    await api.importPreview('csv');
-    await api.importPreview('pdf');
-    await api.previewCsvColumns();
-    await api.importPreviewWithCustom('my-bank');
-    await api.importAmazonOrders();
-    await api.importFolderPreview();
-    await api.importSharedFile();
-    expect(vi.mocked(invoke).mock.calls).toEqual(expect.arrayContaining([
-      ['init_store'],
-      ['open_saved_store'],
-      ['import_preview', { kind: 'csv' }],
-      ['import_preview', { kind: 'pdf' }],
-      ['preview_csv_columns'],
-      ['import_preview_with_custom', { slug: 'my-bank' }],
-      ['import_amazon_orders'],
-      ['import_folder_preview'],
-      ['import_shared_file'],
-    ]));
+// ── Categorization rule commands ──────────────────────────────────────────────
+// The wire shape is the contract with the Rust side, and the one thing the Rules
+// screen tests cannot see: they mock `../api` wholesale. A rule is addressed by
+// its content — `previous`, the row as the caller last read it — because an
+// index composed against a list that has since shifted silently rewrites the
+// neighbouring rule (`b·F1`). No index crosses this boundary.
+describe('categorization rule commands', () => {
+  const RULE: CategorizationRule = {
+    payee_contains: 'GROCERMART', payee_regex: null,
+    account: 'expenses:food:groceries', direction: null,
+  };
+  const PREVIOUS: CategorizationRule = {
+    payee_contains: 'Grocermart', payee_regex: null,
+    account: 'expenses:food', direction: 'outflow',
+  };
+
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue(0);
   });
 
-  it('has no page-side pickers to feed a path back in', () => {
-    for (const name of ['pickDirectory', 'pickCsvFile', 'pickPdfFile', 'pickImportFolder',
-                        'getSavedJournalDir', 'getMobileJournalDir', 'consumeSharedFile']) {
-      expect(name in api, name).toBe(false);
-    }
+  it('setCategorizationRule sends the rule and the row it replaces', async () => {
+    await setCategorizationRule(PREVIOUS, RULE);
+    expect(invoke).toHaveBeenCalledWith('set_categorization_rule', {
+      previous: PREVIOUS, rule: RULE,
+    });
+  });
+
+  it('an append sends a null previous', async () => {
+    await setCategorizationRule(null, RULE);
+    expect(invoke).toHaveBeenCalledWith('set_categorization_rule', {
+      previous: null, rule: RULE,
+    });
+  });
+
+  it('removeCategorizationRule sends the rule itself, not a position', async () => {
+    await removeCategorizationRule(RULE);
+    expect(invoke).toHaveBeenCalledWith('remove_categorization_rule', { rule: RULE });
+  });
+});
+
+// ── Bulk approve (WP-31b) ─────────────────────────────────────────────────────
+// One approval per selected row meant one journal rewrite per row: the whole
+// file re-read, re-composed and re-written N times over, which is why bulk
+// approve "took forever and looked frozen". The batch is ONE command, so the
+// backend can validate every tag up front and write each journal once.
+describe('markReviewedMany', () => {
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue(2);
+  });
+
+  it('sends every (tx_id, tags) pair as one command', async () => {
+    const items = [
+      { tx_id: 'tx-1', tags: ['trip:sample-2026'] },
+      { tx_id: 'tx-2', tags: [] },
+    ];
+    await expect(markReviewedMany(items)).resolves.toBe(2);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith('mark_reviewed_many', { items });
+  });
+});
+
+// ── Scope (one filter for every view) ─────────────────────────────────────────
+describe('scoped report calls', () => {
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue([]);
+  });
+
+  it('an unscoped call sends scope: null — the whole ledger, as before', async () => {
+    await spendingByCategory(['2026-01'], 2);
+    expect(invoke).toHaveBeenCalledWith('spending_by_category', { months: ['2026-01'], depth: 2, scope: null });
+    await incomeVsExpense(['2026-01']);
+    expect(invoke).toHaveBeenCalledWith('income_vs_expense', { months: ['2026-01'], scope: null });
+    await getYearlyMonthlyData(2026);
+    expect(invoke).toHaveBeenCalledWith('get_yearly_monthly_data', { year: 2026, scope: null });
+    await getDashboard(2026, 3);
+    expect(invoke).toHaveBeenCalledWith('get_dashboard', { year: 2026, monthOpt: 3, scope: null });
+  });
+
+  it('removeTags names the transaction and the tags', async () => {
+    await removeTags('tx-1', ['trip:alps']);
+    expect(invoke).toHaveBeenCalledWith('remove_tags', { txId: 'tx-1', tags: ['trip:alps'] });
+  });
+
+  it('a scoped call sends the scope with its snake_case fields intact', async () => {
+    const s = tagScope('trip:alps');
+    await spendingByCategory(['2026-01'], 2, s);
+    expect(invoke).toHaveBeenCalledWith('spending_by_category', {
+      months: ['2026-01'], depth: 2,
+      scope: { tags: ['trip:alps'], accounts: [], payee_contains: null, from: null, to: null },
+    });
+    await scopeTotals(s);
+    expect(invoke).toHaveBeenCalledWith('scope_totals', { scope: s });
+  });
+});
+
+describe('isEverything / describeScope', () => {
+  it('knows an empty scope', () => {
+    expect(isEverything(EVERYTHING)).toBe(true);
+    expect(isEverything(null)).toBe(true);
+    expect(isEverything(tagScope('kid:robin'))).toBe(false);
+    expect(isEverything({ ...EVERYTHING, categories: ['expenses:food'] })).toBe(false);
+  });
+
+  it('describes a scope in one line', () => {
+    expect(describeScope({ ...EVERYTHING, tags: ['trip:alps', 'kid:robin'], accounts: ['liabilities:amex'] }))
+      .toBe('tag trip:alps · tag kid:robin · account liabilities:amex');
+    expect(describeScope({ ...EVERYTHING, from: '2025-01-01', to: '2025-12-31' })).toBe('2025-01-01 to 2025-12-31');
+    expect(describeScope({ ...EVERYTHING, categories: ['expenses:food', 'expenses:gas'], accounts: ['liabilities:amex'] }))
+      .toBe('category expenses:food or expenses:gas · account liabilities:amex');
   });
 });

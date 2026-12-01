@@ -29,7 +29,11 @@ use std::str::FromStr;
 pub struct AmazonOrderItem {
     pub title:      String,
     pub category:   String,
-    pub quantity:   u32,
+    /// `None` when the export's `Quantity` cell is blank or does not parse as a
+    /// count (`1.0`, `-1`, `2 pcs`). Report `B:B-18`: it used to fall back to
+    /// `1`, which is reference data a reviewer cannot tell from a real count.
+    /// Serialized as `null`; an older sidecar carrying `1` still reads back.
+    pub quantity:   Option<u32>,
     pub item_total: String, // Decimal as string (mirrors hledger convention)
 }
 
@@ -141,7 +145,9 @@ pub fn parse_amazon_csv(csv_text: &str) -> Result<Vec<AmazonOrder>> {
             Err(_) => continue,
         };
 
-        let quantity = field(i_quantity).parse::<u32>().unwrap_or(1);
+        // `.ok()`, not `unwrap_or(1)` — an unreadable cell is an unknown
+        // quantity, and saying so is the only honest answer (report `B:B-18`).
+        let quantity = field(i_quantity).parse::<u32>().ok();
 
         let item = AmazonOrderItem {
             title:      field(i_title).to_string(),
@@ -205,7 +211,26 @@ pub fn read_amazon_orders(journal_dir: &Path) -> Result<Vec<AmazonOrder>> {
     Ok(out)
 }
 
-/// Append new orders to the sidecar, deduped by (order_id, shipment_date).
+/// The sidecar identity of one order-shipment: `(order_id, shipment_date OR
+/// order_date)` — byte for byte the grouping key `parse_amazon_csv` builds at
+/// the `group_date` line.
+///
+/// Report `B:B-13`: dedup used to key on `(order_id, shipment_date)` while the
+/// parser grouped on the fallback form. Two shipments of one order are two
+/// groups, but while both are still pending their `shipment_date` is `None` for
+/// both — so the second was dropped, and dropped permanently: the key was
+/// already in the file, so re-running the import could never add it. A later
+/// $22 card charge then had no Amazon detail to match against and the item // made-up amount
+/// detail was simply gone from the file the user reads during review. The two
+/// keys describe the same thing; disagreeing was never a decision anyone made.
+fn sidecar_key(order: &AmazonOrder) -> (String, String) {
+    (
+        order.order_id.clone(),
+        order.shipment_date.clone().unwrap_or_else(|| order.order_date.clone()),
+    )
+}
+
+/// Append new orders to the sidecar, deduped by [`sidecar_key`].
 /// Returns the number of orders that were actually new.
 ///
 /// Dedup is done in-memory against the existing file, but the writer uses
@@ -219,14 +244,13 @@ pub fn append_amazon_orders(journal_dir: &Path, orders: &[AmazonOrder]) -> Resul
     }
 
     let existing = read_amazon_orders(journal_dir)?;
-    let mut seen: std::collections::HashSet<(String, Option<String>)> = existing.iter()
-        .map(|o| (o.order_id.clone(), o.shipment_date.clone()))
-        .collect();
+    let mut seen: std::collections::HashSet<(String, String)> =
+        existing.iter().map(sidecar_key).collect();
 
     // Collect only the genuinely new rows; everything else is already on disk.
     let mut to_append: Vec<&AmazonOrder> = Vec::new();
     for o in orders {
-        let key = (o.order_id.clone(), o.shipment_date.clone());
+        let key = sidecar_key(o);
         if seen.contains(&key) { continue; }
         seen.insert(key);
         to_append.push(o);

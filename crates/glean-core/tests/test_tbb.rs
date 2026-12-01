@@ -32,13 +32,14 @@ fn envelope_allocations_from(rows: &[(&str, &str, &str)]) -> EnvelopeConfig {
 /// only consults `envelopes` + `envelope_allocations`.
 fn stub_config(envelopes: Vec<Envelope>, allocs: EnvelopeConfig) -> GleanConfig {
     use glean_core::models::config::{
-        CurrencyConfig, ImportConfig, SyncConfig, TithingConfig,
+        CurrencyConfig, ImportConfig, SyncConfig, TithingConfig, VoidConfig,
     };
     GleanConfig {
         tithing: TithingConfig {
             base_accounts: vec![],
             exclude_accounts: vec![],
             rate: 0.10,
+            paid_accounts: vec!["expenses:giving:tithing".into()],
         },
         sync: SyncConfig {
             journal_dir: ".".into(),
@@ -49,9 +50,16 @@ fn stub_config(envelopes: Vec<Envelope>, allocs: EnvelopeConfig) -> GleanConfig 
         import: ImportConfig::default(),
         rules: vec![],
         currency: CurrencyConfig::default(),
+        void: VoidConfig::default(),
         envelopes,
         envelope_allocations: allocs,
         recurring: vec![],
+        undo: Default::default(),
+        paystub: Default::default(),
+        spread: Default::default(),
+        views: Vec::new(),
+        buckets: Default::default(),
+        safe_to_spend: Default::default(),
     }
 }
 

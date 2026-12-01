@@ -1,0 +1,88 @@
+    EARNINGS STATEMENT
+
+
+         EXAMPLE ROBOTICS INC                                                                                                                                           ADVICE OF DEPOSIT
+         EXAMPLE ROBOTICS INC
+         (Legal Address)
+         1 Example Plaza                                                                                                                                                    PAY PERIOD:
+         Exampleton, ST 00000
+         Phone: 5550000000
+
+
+                                                                                                                      ECK                                              09/06/2025 - 09/19/2025
+
+
+         (Work address)
+         2 Sample Way
+         Sampleville, ST 00000
+
+                                                                                                                 A C H                                                               PAY DATE:
+                                                                                                                                                                                     09/26/2025
+
+
+
+                                                 T
+         Phone: 5550000000
+
+
+
+                                              N O                                                                                                                                   GROSS PAY:
+                                                                                                                                                                                     $12,001.50
+         PAID TO:
+         Jordan Q Sample
+
+
+                                        IS IS                                                                                                                                         NET PAY:
+
+
+
+                                     TH
+                                                                                                                                                                                     $7,951.00
+
+         100 Example Lane
+         Springfield, ST 00000
+         SSN: ...0000
+
+
+
+
+    TIME OFF                         USED (HOURS)    ACCRUED (HOURS)              BALANCE (HOURS)      DEDUCTIONS            CURRENT EMP.    CURRENT CO.               YTD EMP.          YTD CO.
+                                                                                                                               DEDUCTION     CONTRIBUTION             DEDUCTION     CONTRIBUTION
+    Paid Sick and Safe Leave             0.00                      2.67                     2.67       Vision Deductions            $0.00         $12.00                $0.00             $12.00
+
+    Voting Time                          0.00                         -                Unlimited       Medical Deductions          $40.00        $500.00               $40.00            $500.00
+
+                                                                                                       Dental Deductions            $0.00         $60.00                $0.00             $60.00
+    EARNINGS                        RATE           HOURS             CURRENT                 YTD
+    Salary                          -            80.00             $4,000.00           $4,000.00       Long Term                    $0.00          $4.00                $0.00              $4.00
+                                                                                                       Disability
+    Bonus                           -                -             $4,000.00           $4,000.00       Deductions
+
+    Relocation Bonus                -                -             $4,000.00           $4,000.00       Voluntary Life               $9.00          $0.00                $9.00              $0.00
+                                                                                                       Deductions
+    Life Deductions                 -                -                 $1.50               $1.50
+    (Imputed-Earning)
+                                                                                                       SUMMARY                                       CURRENT                               YTD
+
+    EMPLOYEE TAXES WITHHELD                           CURRENT                               YTD        Gross Pay                                        $12,001.50                    $12,001.50
+    Federal Income Tax                              $2,500.00                          $2,500.00
+                                                                                                       Imputed Pay                                           $1.50                         $1.50
+    Medicare                                          $174.00                            $174.00
+                                                                                                       Deductions                                           $49.00                        $49.00
+    Social Security                                   $744.00                            $744.00
+                                                                                                       Taxes                                             $4,000.00                     $4,000.00
+    State Withholding - CO                            $528.00                            $528.00
+                                                                                                       Employer Taxes                                      $900.00                       $900.00
+    FLI Withholding - CO                               $54.00                             $54.00
+                                                                                                       Net Pay                                           $7,951.00                     $7,951.00
+
+    EMPLOYER TAXES                                    CURRENT                               YTD        Acct# ...999 Trace:                               $7,951.00                     $7,951.00
+    Employer Medicare Tax                             $174.00                            $174.00       000000000000000
+
+    Federal Unemployment Insurance                     $42.00                             $42.00
+    Tax
+
+
+
+
+Paystub generated by                                                             PAYSTUB ID: 000000000000000000000000                                                www.rippling.com
